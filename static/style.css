@@ -163,3 +163,52 @@ body {
   font-size: 13px;
   margin-top: 12px;
 }
+
+/* Configuration form. */
+.config-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 12px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.field-label {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.field-opt {
+  font-size: 12px;
+  opacity: 0.7;
+}
+
+.field input {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 13px;
+  color: var(--text);
+  font-family: 'SF Mono', 'Fira Code', monospace;
+}
+.field input::placeholder { color: var(--text-muted); opacity: 0.6; }
+.field input:focus {
+  outline: none;
+  border-color: var(--primary);
+}
+
+.config-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.config-msg {
+  font-size: 13px;
+}
+.config-msg.ok { color: var(--success); }
+.config-msg.error { color: var(--danger); }

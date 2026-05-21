@@ -242,6 +242,128 @@ func TestManager_EnableFailureClearsEnabled(t *testing.T) {
 	}
 }
 
+// TestManager_SetConfigRefreshesWiring: a Manager built unconfigured can be
+// reconfigured at runtime via SetConfig so a subsequent Enable succeeds —
+// this is the no-redeploy reconfiguration path.
+func TestManager_SetConfigRefreshesWiring(t *testing.T) {
+	fake := &fakeFunneler{publicURL: "https://x.ts.net", tailnet: "x.ts.net"}
+	m := NewManager(Config{}). // unconfigured at construction
+					WithFunneler(func() Funneler { return fake })
+
+	if m.Configured() {
+		t.Fatal("fresh Manager built with empty Config should not be Configured()")
+	}
+	if err := m.Enable(context.Background()); err != ErrNotConfigured {
+		t.Fatalf("Enable before SetConfig: got %v want ErrNotConfigured", err)
+	}
+
+	// Reconfigure at runtime.
+	m.SetConfig(Config{AuthKey: "runtime-key", EdgeURL: "http://edge.local"})
+	if !m.Configured() {
+		t.Fatal("after SetConfig the Manager should be Configured()")
+	}
+	if got := m.EffectiveConfig(); got.AuthKey != "runtime-key" || got.EdgeURL != "http://edge.local" {
+		t.Errorf("EffectiveConfig after SetConfig: got %+v", got)
+	}
+
+	// The subsequent Enable must now see the new wiring and succeed.
+	if err := m.Enable(context.Background()); err != nil {
+		t.Fatalf("Enable after SetConfig: unexpected error %v", err)
+	}
+	if st := m.Status(); !st.Running {
+		t.Errorf("after Enable: want running, got %+v", st)
+	}
+	_ = m.Disable(context.Background())
+}
+
+// TestManager_EnablePersistsIntent: a successful Enable invokes the persist
+// hook with true; a Disable invokes it with false. This is what lets a pod
+// restart resume a tunnel the user had on.
+func TestManager_EnablePersistsIntent(t *testing.T) {
+	fake := &fakeFunneler{publicURL: "https://x.ts.net", tailnet: "x.ts.net"}
+
+	var mu sync.Mutex
+	var intents []bool
+	m := newTestManager(t, "http://edge.local", fake).
+		WithEnablePersister(func(enabled bool) {
+			mu.Lock()
+			intents = append(intents, enabled)
+			mu.Unlock()
+		})
+
+	if err := m.Enable(context.Background()); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	if err := m.Disable(context.Background()); err != nil {
+		t.Fatalf("Disable: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(intents) != 2 || intents[0] != true || intents[1] != false {
+		t.Errorf("persist hook calls: got %v want [true false]", intents)
+	}
+}
+
+// TestManager_EnableFailureDoesNotPersistIntent: when Enable fails, the
+// persist hook MUST NOT be told the tunnel is on — a broken config must not
+// be recorded as "should resume".
+func TestManager_EnableFailureDoesNotPersistIntent(t *testing.T) {
+	fake := &fakeFunneler{startErr: errors.New("tailnet unreachable")}
+
+	var mu sync.Mutex
+	var calls int
+	m := newTestManager(t, "http://edge.local", fake).
+		WithEnablePersister(func(bool) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+		})
+
+	if err := m.Enable(context.Background()); err == nil {
+		t.Fatal("Enable: expected an error from a failing Start()")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 0 {
+		t.Errorf("a failed Enable must not invoke the persist hook, got %d calls", calls)
+	}
+}
+
+// TestManager_ShutdownDoesNotPersistOff: Shutdown (process exit) tears the
+// tunnel down WITHOUT recording an OFF intent — so a pod restart resumes a
+// tunnel the user had on. Disable (user intent) does record OFF.
+func TestManager_ShutdownDoesNotPersistOff(t *testing.T) {
+	fake := &fakeFunneler{publicURL: "https://x.ts.net", tailnet: "x.ts.net"}
+
+	var mu sync.Mutex
+	var intents []bool
+	m := newTestManager(t, "http://edge.local", fake).
+		WithEnablePersister(func(enabled bool) {
+			mu.Lock()
+			intents = append(intents, enabled)
+			mu.Unlock()
+		})
+
+	if err := m.Enable(context.Background()); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	if err := m.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	st := m.Status()
+	if st.Enabled || st.Running {
+		t.Errorf("after Shutdown: want fully down, got %+v", st)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	// Only the Enable's true should have been persisted — Shutdown is silent.
+	if len(intents) != 1 || intents[0] != true {
+		t.Errorf("persist hook calls: got %v want [true] (Shutdown must not persist OFF)", intents)
+	}
+}
+
 // TestReverseProxy_PreservesHostHeader is the CHAT-t5d1u.6 acceptance check:
 // inbound traffic over the Funnel MUST reach the Moses edge with the ORIGINAL
 // public Host header intact — the platform's CSRF defence checks Origin==Host,

@@ -31,6 +31,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -122,17 +123,32 @@ func main() {
 		}
 	}
 
-	// Build the tunnel manager from the environment. The TS_AUTHKEY value is
-	// read into the Config here and never logged.
-	tunnelManager = tunnel.NewManager(tunnel.ConfigFromEnv())
+	// Build the tunnel manager from the LAYERED config: env values are the
+	// deploy-time fallback, the persisted runtime-config file (written by the
+	// control panel) overrides them. The TS_AUTHKEY value is read into the
+	// Config here and never logged.
+	effectiveCfg, persistedRC, cfgErr := tunnel.ResolveConfig()
+	if cfgErr != nil {
+		// A malformed persisted file should not crash the connector — fall
+		// back to the env layer so the panel can still rewrite the config.
+		log.Printf("tunnel: WARN failed to load persisted runtime config, using env only: %v", cfgErr)
+		effectiveCfg = tunnel.EnvConfig()
+		persistedRC = tunnel.RuntimeConfig{}
+	}
+	tunnelManager = tunnel.NewManager(effectiveCfg).
+		WithEnablePersister(persistEnableIntent)
 
-	// Auto-start the Funnel on boot when the operator opted in
-	// (MOSES_TUNNEL_AUTOSTART) AND the tunnel is configured. A fresh deploy
-	// with autostart off does NOT expose the platform until a human enables
-	// it from the control panel — exposing the whole platform is opt-in.
-	if tunnel.AutoStartRequested() && tunnelManager.Configured() {
+	// Auto-start the Funnel on boot when EITHER:
+	//   - the operator opted in via MOSES_TUNNEL_AUTOSTART, OR
+	//   - the persisted runtime config records enabled=true (a human already
+	//     consented from the control panel, so a pod restart should resume).
+	// In both cases the tunnel must also be Configured(). A fresh deploy with
+	// no persisted config and autostart off does NOT expose the platform —
+	// opt-in is preserved.
+	wantAutoStart := tunnel.AutoStartRequested() || tunnel.PersistedEnableIntent(persistedRC)
+	if wantAutoStart && tunnelManager.Configured() {
 		go func() {
-			log.Printf("tunnel: MOSES_TUNNEL_AUTOSTART set — bringing the Funnel up")
+			log.Printf("tunnel: auto-start requested (env autostart or persisted enable intent) — bringing the Funnel up")
 			if err := tunnelManager.Enable(context.Background()); err != nil {
 				log.Printf("tunnel: auto-start failed: %v", err)
 			}
@@ -201,8 +217,10 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	// Tear the Funnel + reverse proxy down before the control server so the
-	// public surface closes first.
-	if err := tunnelManager.Disable(ctx); err != nil {
+	// public surface closes first. Shutdown (not Disable) leaves the
+	// persisted enable intent untouched — a pod restart resumes a tunnel the
+	// user had on.
+	if err := tunnelManager.Shutdown(ctx); err != nil {
 		log.Printf("tunnel: shutdown error: %v", err)
 	}
 	if err := srv.Shutdown(ctx); err != nil {
@@ -237,11 +255,29 @@ func registerAPIRoutes(mux *http.ServeMux, baseURL string) {
 
 	// Control endpoints — registered ONCE under MOSES_BASE_PATH.
 	//   GET  /api/v1/status         — secret-free tunnel snapshot.
+	//   GET  /api/v1/tunnel/config  — secret-free runtime-config view.
+	//   POST /api/v1/tunnel/config  — persist runtime config (merge).
 	//   POST /api/v1/tunnel/enable  — start the Funnel + reverse proxy.
-	//   POST /api/v1/tunnel/disable — stop them (in-memory state).
+	//   POST /api/v1/tunnel/disable — stop them.
 	mux.HandleFunc(baseURL+"/api/v1/status", handleStatus)
+	mux.HandleFunc(baseURL+"/api/v1/tunnel/config", handleTunnelConfig)
 	mux.HandleFunc(baseURL+"/api/v1/tunnel/enable", handleTunnelEnable)
 	mux.HandleFunc(baseURL+"/api/v1/tunnel/disable", handleTunnelDisable)
+}
+
+// persistEnableIntent is the Manager's enable-persister hook (see
+// Manager.WithEnablePersister). It records the user's last on/off intent into
+// the persisted runtime-config file so a pod restart can resume a tunnel the
+// user had on. A persistence failure is logged, never fatal — the in-memory
+// tunnel state is still correct; only the cross-restart resume is affected.
+//
+// The state directory is taken from the env layer (the file lives inside it);
+// the auth key is never touched here.
+func persistEnableIntent(enabled bool) {
+	stateDir := tunnel.EnvConfig().StateDir
+	if _, err := tunnel.SaveRuntimeConfig(stateDir, tunnel.RuntimeConfig{Enabled: &enabled}); err != nil {
+		log.Printf("tunnel: WARN failed to persist enable intent (enabled=%v): %v", enabled, err)
+	}
 }
 
 // mosesContext holds Moses platform headers extracted from the request.
@@ -391,8 +427,10 @@ func tunnelSnapshot() tunnel.State {
 }
 
 // handleStatus answers GET /api/v1/status with a secret-free snapshot of the
-// tunnel — { enabled, running, publicURL, provider, tailnet }. The TS_AUTHKEY
-// is NEVER included (the tunnel.State struct carries no secret field).
+// tunnel — { enabled, running, publicURL, provider, tailnet } — plus the
+// secret-free runtime-config view so the panel can render configured /
+// not-configured state from a single call. The TS_AUTHKEY is NEVER included
+// (neither tunnel.State nor RuntimeConfigView carries a secret field).
 func handleStatus(w http.ResponseWriter, r *http.Request) {
 	if enforceTenantMatch(w, r) {
 		return
@@ -404,6 +442,7 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 		"version": "1.0.0",
 		"uptime":  time.Since(startTime).Round(time.Second).String(),
 		"tunnel":  tunnelSnapshot(),
+		"config":  runtimeConfigView(),
 		"moses":   mc,
 		"env": map[string]string{
 			"port":            os.Getenv("PORT"),
@@ -480,6 +519,141 @@ func handleTunnelDisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeTunnelResult(w, http.StatusOK)
+}
+
+// tunnelConfigRequest is the JSON body of POST /api/v1/tunnel/config. Every
+// field is a pointer so the merge can tell "field absent" (leave as-is) from
+// "field set" — saving only updates the fields the caller supplied.
+type tunnelConfigRequest struct {
+	TSAuthKey *string `json:"tsAuthKey,omitempty"`
+	EdgeURL   *string `json:"edgeURL,omitempty"`
+	Hostname  *string `json:"hostname,omitempty"`
+}
+
+// runtimeConfigView builds the secret-free runtime-config view from the
+// Manager's current effective config. Tolerates a nil manager (only reachable
+// in a unit test) by falling back to the resolved layered config.
+func runtimeConfigView() tunnel.RuntimeConfigView {
+	if tunnelManager == nil {
+		cfg, _, err := tunnel.ResolveConfig()
+		if err != nil {
+			cfg = tunnel.EnvConfig()
+		}
+		return tunnel.BuildRuntimeConfigView(cfg)
+	}
+	return tunnel.BuildRuntimeConfigView(tunnelManager.EffectiveConfig())
+}
+
+// handleTunnelConfig answers GET and POST /api/v1/tunnel/config.
+//
+//   - GET reports the secret-free runtime-config view: booleans
+//     authKeyConfigured / edgeURLConfigured, the edgeURL, and hostname. The
+//     auth key is NEVER returned.
+//   - POST persists a partial runtime config (merge — only supplied fields
+//     are updated) and refreshes the Manager's effective config so a
+//     subsequent enable sees the new wiring. Mutating → tenant-checked.
+//
+// This is what lets a deployed connector be reconfigured from its control
+// panel without a Helm redeploy.
+func handleTunnelConfig(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		if enforceTenantMatch(w, r) {
+			return
+		}
+		writeConfigResult(w, http.StatusOK)
+	case http.MethodPost:
+		handleTunnelConfigSave(w, r)
+	default:
+		writeMethodNotAllowed(w)
+	}
+}
+
+// handleTunnelConfigSave implements POST /api/v1/tunnel/config.
+func handleTunnelConfigSave(w http.ResponseWriter, r *http.Request) {
+	if enforceTenantMatch(w, r) {
+		return
+	}
+
+	var req tunnelConfigRequest
+	if r.Body != nil {
+		// Cap the body — this is a tiny config payload.
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024))
+		if err := dec.Decode(&req); err != nil {
+			writeTunnelError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+
+	// Validate the edge URL if one was supplied — it must be absolute, or the
+	// reverse proxy cannot route. An empty/whitespace string is treated as
+	// "not supplied" so a stray "" does not clobber a working edge URL.
+	if req.EdgeURL != nil {
+		if v := strings.TrimSpace(*req.EdgeURL); v != "" {
+			u, err := url.Parse(v)
+			if err != nil || u.Scheme == "" || u.Host == "" {
+				writeTunnelError(w, http.StatusBadRequest,
+					"edgeURL must be an absolute URL, e.g. http://moses-gateway.moses.svc.cluster.local")
+				return
+			}
+			req.EdgeURL = &v
+		} else {
+			req.EdgeURL = nil
+		}
+	}
+	// Normalise the auth key: trim, and treat empty as "not supplied" so a
+	// blank field in the form does not wipe a working key.
+	if req.TSAuthKey != nil {
+		if v := strings.TrimSpace(*req.TSAuthKey); v != "" {
+			req.TSAuthKey = &v
+		} else {
+			req.TSAuthKey = nil
+		}
+	}
+	// Hostname is optional and MAY be cleared — an explicit "" is honoured.
+	if req.Hostname != nil {
+		v := strings.TrimSpace(*req.Hostname)
+		req.Hostname = &v
+	}
+
+	if tunnelManager == nil {
+		writeServerError(w, "tunnel manager not initialised")
+		return
+	}
+
+	// Persist (merge) into the runtime-config file. The state dir is the env
+	// layer's — the file lives inside it.
+	stateDir := tunnel.EnvConfig().StateDir
+	patch := tunnel.RuntimeConfig{
+		TSAuthKey: req.TSAuthKey,
+		EdgeURL:   req.EdgeURL,
+		Hostname:  req.Hostname,
+	}
+	merged, err := tunnel.SaveRuntimeConfig(stateDir, patch)
+	if err != nil {
+		// The error never carries the auth key (it is an os/json error).
+		log.Printf("tunnel: config save failed: %v", err)
+		writeServerError(w, "failed to persist runtime config")
+		return
+	}
+
+	// Refresh the Manager's effective config so a subsequent Enable sees the
+	// new wiring. Re-resolve through the layering so env still backstops any
+	// field the user did not set.
+	effective := tunnel.ApplyRuntimeConfig(tunnel.EnvConfig(), merged)
+	tunnelManager.SetConfig(effective)
+
+	writeConfigResult(w, http.StatusOK)
+}
+
+// writeConfigResult writes the secret-free runtime-config view as JSON.
+func writeConfigResult(w http.ResponseWriter, code int) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"config": runtimeConfigView(),
+		"tunnel": tunnelSnapshot(),
+	})
 }
 
 func writeMethodNotAllowed(w http.ResponseWriter) {

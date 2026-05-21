@@ -44,7 +44,20 @@ The reverse proxy **does not rewrite the inbound `Host` header**. The Moses plat
 
 ### The auth key is a secret
 
-`TS_AUTHKEY` is consumed by `tsnet` and is **never** logged, never returned by any endpoint, and never written to a ConfigMap or values file. It is supplied via a Kubernetes Secret. The `/api/v1/status` payload is structurally secret-free.
+`TS_AUTHKEY` is consumed by `tsnet` and is **never** logged, never returned by any endpoint, and never written to a ConfigMap or values file. It is supplied via a Kubernetes Secret **or** the runtime-config file (see below). The `/api/v1/status` and `/api/v1/tunnel/config` payloads are structurally secret-free — they report an `authKeyConfigured` boolean, never the key.
+
+### Runtime configuration — no redeploy
+
+The connector resolves its config from **two layers**:
+
+| Layer | Source | Role |
+|---|---|---|
+| env | `TS_AUTHKEY` / `MOSES_EDGE_URL` / `TS_HOSTNAME` | Deploy-time default, wired once via Helm. |
+| file | `runtime-config.json` inside `TS_STATE_DIR` | Runtime user config, written by the control panel. **Overrides** env field-by-field. |
+
+This means a **deployed** connector can be (re)configured straight from its control panel — no `helm upgrade`. The persisted file lives on the same PVC as the tsnet node keys (the connector's own `ReadWriteOnce` volume), is written **mode 0600**, and holds the auth key as a secret that is never logged or echoed. Saving **merges**: a `POST /api/v1/tunnel/config` only updates the fields it carries, so a blank auth-key field keeps the current key.
+
+The file also records the last **enable intent** (`enabled: true/false`). On boot the connector resumes the Funnel when `MOSES_TUNNEL_AUTOSTART` is set **or** the persisted file records `enabled: true` — a human who turned remote access on once gets it back after a pod restart. A fresh deploy with no persisted file still exposes nothing until someone opts in.
 
 ## Layout
 
@@ -70,7 +83,7 @@ moses-tunnel/
 │   └── tunnel/               # the tunnel + reverse proxy
 │       ├── tunnel.go         # Manager: enable/disable, reverse proxy
 │       ├── tsnet.go          # the only file importing tailscale.com/tsnet
-│       ├── config.go         # env wiring + URL helper
+│       ├── config.go         # env wiring + persisted runtime config + URL helper
 │       ├── tunnel_test.go    # incl. Host-preservation acceptance test
 │       └── config_test.go
 ├── api/
@@ -92,21 +105,25 @@ All registered under `MOSES_BASE_PATH` (collapses to the bare path for standalon
 
 | Method | Path | Description |
 |---|---|---|
-| `GET`  | `/api/v1/status` | Connector uptime + a secret-free tunnel snapshot: `{ enabled, running, publicURL, provider, tailnet }`. |
-| `POST` | `/api/v1/tunnel/enable` | Start the Funnel listener + reverse proxy. Idempotent. |
-| `POST` | `/api/v1/tunnel/disable` | Stop them. In-memory state. Idempotent. |
+| `GET`  | `/api/v1/status` | Connector uptime + a secret-free tunnel snapshot `{ enabled, running, publicURL, provider, tailnet }` + the secret-free runtime-config view. |
+| `GET`  | `/api/v1/tunnel/config` | Secret-free runtime-config view: `{ authKeyConfigured, edgeURLConfigured, edgeURL, hostname }`. Never the auth key. |
+| `POST` | `/api/v1/tunnel/config` | Persist runtime config — JSON `{ tsAuthKey?, edgeURL?, hostname? }`, merged. Reconfigures the connector with no redeploy. |
+| `POST` | `/api/v1/tunnel/enable` | Start the Funnel listener + reverse proxy. Idempotent. Persists `enabled: true`. |
+| `POST` | `/api/v1/tunnel/disable` | Stop them. Persists `enabled: false`. Idempotent. |
 | `GET`  | `/health` | Kubernetes / kubelet probe. |
 | `GET`  | `/api/openapi.json` | OpenAPI spec (platform discovery hook). |
 
 ## Environment variables
 
+All of `TS_AUTHKEY` / `MOSES_EDGE_URL` / `TS_HOSTNAME` are the **deploy-time fallback layer** — the persisted runtime-config file (set via `POST /api/v1/tunnel/config`) overrides them. A connector with no env wiring at all can be configured entirely from its control panel.
+
 | Env var | Purpose |
 |---|---|
-| `TS_AUTHKEY` | **Secret.** Tailscale auth key used by `tsnet` to join the tailnet. Never logged or echoed. |
-| `TS_STATE_DIR` | tsnet state directory. Default `/var/lib/moses-tunnel/tsnet`. **Must be a persisted volume** for a stable public hostname. |
-| `TS_HOSTNAME` | Optional desired tailnet node name (the left-most label of the public URL). |
-| `MOSES_EDGE_URL` | **Required to enable the tunnel.** Absolute URL of the in-cluster Moses edge (Gateway / ingress controller — the service that owns the `/apps` route). |
-| `MOSES_TUNNEL_AUTOSTART` | When truthy *and* the tunnel is configured, the connector brings the Funnel up on boot. Default `false`. |
+| `TS_AUTHKEY` | **Secret.** Tailscale auth key used by `tsnet` to join the tailnet. Never logged or echoed. Overridable at runtime by the persisted config. |
+| `TS_STATE_DIR` | tsnet state directory. Default `/var/lib/moses-tunnel/tsnet`. **Must be a persisted volume** — it holds both the tsnet node keys and the `runtime-config.json` file, so a stable public hostname *and* the runtime config survive restarts. |
+| `TS_HOSTNAME` | Optional desired tailnet node name (the left-most label of the public URL). Overridable at runtime. |
+| `MOSES_EDGE_URL` | Absolute URL of the in-cluster Moses edge (Gateway / ingress controller — the service that owns the `/apps` route). Overridable at runtime. Required (from either layer) to enable the tunnel. |
+| `MOSES_TUNNEL_AUTOSTART` | When truthy *and* the tunnel is configured, the connector brings the Funnel up on boot. The connector ALSO resumes on boot when the persisted config records `enabled: true`. Default `false`. |
 | `MOSES_BASE_PATH` | Sub-path prefix; mounts every route under it. |
 | `MOSES_TENANT_ID` | Required on a deployed pod (CHAT-pxeo.12). Deploy-pinned self-identity. |
 | `MOSES_STRICT_TENANT_CHECK` | Default `true`. A mismatched `X-Moses-Tenant-ID` → 403 on mutating + diagnostic endpoints. |

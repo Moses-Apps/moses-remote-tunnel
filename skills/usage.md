@@ -22,14 +22,36 @@ fresh deploy unless `MOSES_TUNNEL_AUTOSTART` is set.
 
 All under `MOSES_BASE_PATH` (bare path when unset):
 
-- `GET  /api/v1/status` — `{ enabled, running, publicURL, provider, tailnet }`.
-  Never returns the auth key.
+- `GET  /api/v1/status` — `{ enabled, running, publicURL, provider, tailnet }`
+  plus a secret-free `config` view. Never returns the auth key.
+- `GET  /api/v1/tunnel/config` — `{ authKeyConfigured, edgeURLConfigured,
+  edgeURL, hostname }`. Never returns the auth key.
+- `POST /api/v1/tunnel/config` — persist runtime config; body
+  `{ tsAuthKey?, edgeURL?, hostname? }`, merged (only supplied fields update).
 - `POST /api/v1/tunnel/enable` — start the Funnel + reverse proxy. Idempotent.
-- `POST /api/v1/tunnel/disable` — stop them. In-memory state. Idempotent.
+- `POST /api/v1/tunnel/disable` — stop them. Idempotent.
 - `GET  /health`, `GET /api/openapi.json` — probe + discovery hook.
 
-The mutating endpoints enforce the tenant cross-check; a mismatched
-`X-Moses-Tenant-ID` returns 403 before the tunnel is touched.
+The mutating endpoints (`config` POST, `enable`, `disable`) enforce the tenant
+cross-check; a mismatched `X-Moses-Tenant-ID` returns 403 before anything is
+touched.
+
+## Runtime configuration (no redeploy)
+
+The connector resolves config from two layers: the **env** layer (`TS_AUTHKEY`
+/ `MOSES_EDGE_URL` / `TS_HOSTNAME`, wired at deploy time) and the **file**
+layer (`runtime-config.json` inside `TS_STATE_DIR`, written by the control
+panel). The file **overrides** env field-by-field, so a deployed connector can
+be (re)configured from its UI without a `helm upgrade`.
+
+- The persisted file is mode `0600` and holds the auth key as a secret — it is
+  never logged or echoed. The file lives on the same PVC as the tsnet node
+  keys.
+- Saving **merges**: a `POST` only updates the fields it carries.
+- The file also records the last enable intent (`enabled: true/false`). On
+  boot the connector resumes the Funnel when `MOSES_TUNNEL_AUTOSTART` is set
+  OR the file records `enabled: true`. A fresh deploy with no file still
+  exposes nothing — opt-in is preserved.
 
 ## Architecture
 
@@ -42,16 +64,19 @@ The mutating endpoints enforce the tenant cross-check; a mismatched
   - `tsnet.go` — the **only** file importing `tailscale.com/tsnet`. Everything
     else works against the `Funneler` interface, which keeps tests
     tailnet-free.
-  - `config.go` — environment wiring + the public-URL helper.
+  - `config.go` — env wiring, the persisted runtime-config file (load/save/
+    merge + the layered resolver), and the public-URL helper.
 - `internal/config/` — `MOSES_TENANT_ID` deploy-pinned self-identity.
 - `static/` — the control panel (plain HTML/CSS/JS, embedded via `//go:embed`,
   no build step). Includes a tiny vendored QR generator (`qrcode.js`).
 
 ## Hard rules when extending
 
-1. **Never log, return, or persist `TS_AUTHKEY`.** It is a secret. The
-   `tunnel.State` struct is structurally secret-free — keep it that way. If
-   you add a status field, it must not be auth-key-shaped.
+1. **Never log or return `TS_AUTHKEY`.** It is a secret. The `tunnel.State`
+   and `tunnel.RuntimeConfigView` structs are structurally secret-free — keep
+   them that way. If you add a status field, it must not be auth-key-shaped.
+   The auth key IS persisted, but only into `runtime-config.json` mode `0600`
+   on the connector's own PVC — never a ConfigMap, log line, or response body.
 2. **Never rewrite the inbound `Host` header in the reverse proxy.** The
    platform's CSRF check needs `Origin == Host`. The proxy `Director` sets
    only the outbound URL scheme/host; `req.Host` stays as the public client

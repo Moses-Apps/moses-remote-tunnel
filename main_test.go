@@ -147,7 +147,7 @@ func TestOpenAPISpec_DeclaresControlEndpoints(t *testing.T) {
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		t.Fatalf("parse OpenAPI spec: %v", err)
 	}
-	for _, want := range []string{"/health", "/api/v1/status", "/api/v1/tunnel/enable", "/api/v1/tunnel/disable"} {
+	for _, want := range []string{"/health", "/api/v1/status", "/api/v1/tunnel/config", "/api/v1/tunnel/enable", "/api/v1/tunnel/disable"} {
 		if _, ok := spec.Paths[want]; !ok {
 			t.Errorf("OpenAPI spec missing path %q", want)
 		}
@@ -300,11 +300,14 @@ func TestStatus_IncludesSecretFreeTunnelSnapshot(t *testing.T) {
 	if body.Tunnel.Enabled || body.Tunnel.Running {
 		t.Errorf("fresh tunnel: want enabled=false running=false, got %+v", body.Tunnel)
 	}
-	// The auth key must never appear anywhere in the response.
+	// The auth key VALUE must never appear anywhere in the response. The
+	// runtime-config view carries an "authKeyConfigured" boolean (a status
+	// indicator, not the secret) — so the guard targets the secret value and
+	// genuinely secret-carrying tokens, not the bare "authKey" substring.
 	if strings.Contains(rec.Body.String(), "tskey-SECRET-must-not-leak") {
 		t.Errorf("SECURITY: /api/v1/status leaked the auth key:\n%s", rec.Body.String())
 	}
-	for _, forbidden := range []string{"TS_AUTHKEY", "authKey", "auth_key", "tskey"} {
+	for _, forbidden := range []string{"TS_AUTHKEY", "auth_key", "tskey-", `"tsAuthKey"`} {
 		if strings.Contains(rec.Body.String(), forbidden) {
 			t.Errorf("SECURITY: /api/v1/status body contains forbidden token %q", forbidden)
 		}
@@ -459,6 +462,278 @@ func TestEmbeddingHeadersMiddleware(t *testing.T) {
 				t.Errorf("X-Frame-Options expected empty for %s, got %q", tc.name, gotXFO)
 			}
 		})
+	}
+}
+
+// CHAT-t5d1u.6 runtime-config: POST /api/v1/tunnel/config persists a partial
+// config, refreshes the Manager, and returns the secret-free view. The auth
+// key is accepted but NEVER echoed back.
+func TestTunnelConfig_PostPersistsAndRefreshes(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TS_STATE_DIR", dir)
+	t.Setenv("TS_AUTHKEY", "")
+	t.Setenv("MOSES_EDGE_URL", "")
+	t.Setenv("TS_HOSTNAME", "")
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+
+	tunnelManager = tunnel.NewManager(tunnel.Config{StateDir: dir})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	body := `{"tsAuthKey":"tskey-POST-canary","edgeURL":"http://edge.local","hostname":"desk-1"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/config", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	handleTunnelConfig(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST config: expected 200, got %d body=%q", rec.Code, rec.Body.String())
+	}
+	// The auth key must NEVER be echoed.
+	if strings.Contains(rec.Body.String(), "tskey-POST-canary") {
+		t.Fatalf("SECURITY: POST /config echoed the auth key: %s", rec.Body.String())
+	}
+	for _, forbidden := range []string{"tsAuthKey", "TS_AUTHKEY"} {
+		if strings.Contains(rec.Body.String(), forbidden) {
+			t.Errorf("SECURITY: POST /config body contains forbidden token %q", forbidden)
+		}
+	}
+
+	// The view must report the connector as configured now.
+	var resp struct {
+		Config tunnel.RuntimeConfigView `json:"config"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("parse config response: %v", err)
+	}
+	if !resp.Config.AuthKeyConfigured || !resp.Config.EdgeURLConfigured {
+		t.Errorf("after POST: connector should be configured, got %+v", resp.Config)
+	}
+	if resp.Config.EdgeURL != "http://edge.local" || resp.Config.Hostname != "desk-1" {
+		t.Errorf("after POST: non-secret values not reflected, got %+v", resp.Config)
+	}
+
+	// The Manager must have been refreshed so a subsequent Enable would see
+	// the new wiring.
+	if !tunnelManager.Configured() {
+		t.Error("after POST /config the Manager should be Configured()")
+	}
+
+	// And the file on disk must hold the auth key (it is the connector's
+	// private state on its own PVC).
+	rc, err := tunnel.LoadRuntimeConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadRuntimeConfig: %v", err)
+	}
+	if rc.TSAuthKey == nil || *rc.TSAuthKey != "tskey-POST-canary" {
+		t.Errorf("persisted file should hold the auth key, got %v", rc.TSAuthKey)
+	}
+}
+
+// TestTunnelConfig_PostMergesPartialUpdate: a second POST that only sets the
+// hostname must not wipe the previously-saved auth key / edge URL.
+func TestTunnelConfig_PostMergesPartialUpdate(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TS_STATE_DIR", dir)
+	t.Setenv("TS_AUTHKEY", "")
+	t.Setenv("MOSES_EDGE_URL", "")
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	tunnelManager = tunnel.NewManager(tunnel.Config{StateDir: dir})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	// First POST: full config.
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/config",
+		strings.NewReader(`{"tsAuthKey":"tskey-merge","edgeURL":"http://edge.local"}`))
+	rec := httptest.NewRecorder()
+	handleTunnelConfig(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first POST: got %d", rec.Code)
+	}
+
+	// Second POST: ONLY the hostname.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/config",
+		strings.NewReader(`{"hostname":"desk-renamed"}`))
+	rec = httptest.NewRecorder()
+	handleTunnelConfig(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second POST: got %d body=%q", rec.Code, rec.Body.String())
+	}
+
+	rc, err := tunnel.LoadRuntimeConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadRuntimeConfig: %v", err)
+	}
+	if rc.TSAuthKey == nil || *rc.TSAuthKey != "tskey-merge" {
+		t.Errorf("merge: auth key should survive a hostname-only POST, got %v", rc.TSAuthKey)
+	}
+	if rc.EdgeURL == nil || *rc.EdgeURL != "http://edge.local" {
+		t.Errorf("merge: edge URL should survive a hostname-only POST, got %v", rc.EdgeURL)
+	}
+	if rc.Hostname == nil || *rc.Hostname != "desk-renamed" {
+		t.Errorf("merge: hostname should be updated, got %v", rc.Hostname)
+	}
+}
+
+// TestTunnelConfig_PostRejectsBadEdgeURL: a non-absolute edgeURL is a 400.
+func TestTunnelConfig_PostRejectsBadEdgeURL(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TS_STATE_DIR", dir)
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	tunnelManager = tunnel.NewManager(tunnel.Config{StateDir: dir})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/config",
+		strings.NewReader(`{"edgeURL":"not-a-url"}`))
+	rec := httptest.NewRecorder()
+	handleTunnelConfig(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad edgeURL: expected 400, got %d body=%q", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "E_TUNNEL_ERROR") {
+		t.Errorf("expected E_TUNNEL_ERROR, got %q", rec.Body.String())
+	}
+}
+
+// TestTunnelConfig_PostRejectsBadJSON: a malformed body is a 400.
+func TestTunnelConfig_PostRejectsBadJSON(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TS_STATE_DIR", dir)
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	tunnelManager = tunnel.NewManager(tunnel.Config{StateDir: dir})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/config",
+		strings.NewReader(`{not json`))
+	rec := httptest.NewRecorder()
+	handleTunnelConfig(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("malformed JSON: expected 400, got %d", rec.Code)
+	}
+}
+
+// TestTunnelConfig_Get: GET /api/v1/tunnel/config reports the secret-free
+// view and NEVER the auth key.
+func TestTunnelConfig_Get(t *testing.T) {
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	tunnelManager = tunnel.NewManager(tunnel.Config{
+		AuthKey:  "tskey-GET-canary",
+		EdgeURL:  "http://edge.local",
+		Hostname: "desk-1",
+	})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/tunnel/config", nil)
+	rec := httptest.NewRecorder()
+	handleTunnelConfig(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET config: expected 200, got %d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "tskey-GET-canary") {
+		t.Fatalf("SECURITY: GET /config leaked the auth key: %s", rec.Body.String())
+	}
+	var resp struct {
+		Config tunnel.RuntimeConfigView `json:"config"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("parse GET config: %v", err)
+	}
+	if !resp.Config.AuthKeyConfigured || !resp.Config.EdgeURLConfigured {
+		t.Errorf("GET config: expected configured, got %+v", resp.Config)
+	}
+	if resp.Config.EdgeURL != "http://edge.local" {
+		t.Errorf("GET config: edgeURL not reported, got %q", resp.Config.EdgeURL)
+	}
+}
+
+// TestTunnelConfig_RejectsPUT: an unsupported method is 405.
+func TestTunnelConfig_RejectsPUT(t *testing.T) {
+	tunnelManager = tunnel.NewManager(tunnel.Config{})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/tunnel/config", nil)
+	rec := httptest.NewRecorder()
+	handleTunnelConfig(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("PUT config: expected 405, got %d", rec.Code)
+	}
+}
+
+// TestTunnelConfig_PostTenantMismatch403: the config POST honours the tenant
+// cross-check before it persists anything.
+func TestTunnelConfig_PostTenantMismatch403(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TS_STATE_DIR", dir)
+	t.Setenv("MOSES_TENANT_ID", "self-tenant")
+	t.Setenv("MOSES_DEPLOYED", "")
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "true")
+	tunnelManager = tunnel.NewManager(tunnel.Config{StateDir: dir})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/config",
+		strings.NewReader(`{"edgeURL":"http://edge.local"}`))
+	req.Header.Set("X-Moses-Tenant-ID", "different-tenant")
+	rec := httptest.NewRecorder()
+	handleTunnelConfig(rec, req)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("config POST with tenant mismatch: expected 403, got %d", rec.Code)
+	}
+	// Nothing must have been persisted.
+	if _, err := os.Stat(filepath.Join(dir, "runtime-config.json")); !os.IsNotExist(err) {
+		t.Errorf("a 403'd POST must not persist a config file (stat err=%v)", err)
+	}
+}
+
+// TestTunnelConfig_PersistedEnableResume: a persisted runtime config with
+// enabled=true means a fresh ResolveConfig reports the enable intent — the
+// boot probe resumes the tunnel a human already consented to.
+func TestTunnelConfig_PersistedEnableResume(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TS_STATE_DIR", dir)
+	t.Setenv("TS_AUTHKEY", "env-key")
+	t.Setenv("MOSES_EDGE_URL", "http://env-edge")
+	t.Setenv("MOSES_TUNNEL_AUTOSTART", "") // autostart OFF on purpose
+
+	// Simulate a prior user-consented enable: persistEnableIntent writes
+	// enabled=true into the runtime-config file.
+	persistEnableIntent(true)
+
+	cfg, rc, err := tunnel.ResolveConfig()
+	if err != nil {
+		t.Fatalf("ResolveConfig: %v", err)
+	}
+	// The boot probe condition: autostart OR persisted enable intent.
+	wantResume := tunnel.AutoStartRequested() || tunnel.PersistedEnableIntent(rc)
+	if !wantResume {
+		t.Error("a persisted enabled=true must trigger a boot resume even with autostart off")
+	}
+	if cfg.AuthKey != "env-key" || cfg.EdgeURL != "http://env-edge" {
+		t.Errorf("resolved config should still carry the env wiring, got %+v", cfg)
+	}
+
+	// A subsequent disable persists enabled=false → no resume.
+	persistEnableIntent(false)
+	_, rc, err = tunnel.ResolveConfig()
+	if err != nil {
+		t.Fatalf("ResolveConfig after disable: %v", err)
+	}
+	if tunnel.PersistedEnableIntent(rc) {
+		t.Error("after persistEnableIntent(false) the resume intent must be cleared")
+	}
+}
+
+// CHAT-8qiu0: the /api/v1/tunnel/config endpoint mounts under MOSES_BASE_PATH.
+func TestRoutes_TunnelConfigUnderBasePath(t *testing.T) {
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	tunnelManager = tunnel.NewManager(tunnel.Config{})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	mux := http.NewServeMux()
+	registerAPIRoutes(mux, "/apps/t/x")
+	req := httptest.NewRequest(http.MethodGet, "/apps/t/x/api/v1/tunnel/config", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code == http.StatusNotFound {
+		t.Errorf("GET /apps/t/x/api/v1/tunnel/config: route not registered (404)")
 	}
 }
 

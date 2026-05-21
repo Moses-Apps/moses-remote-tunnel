@@ -45,6 +45,7 @@
                     "version": { "type": "string" },
                     "uptime": { "type": "string" },
                     "tunnel": { "$ref": "#/components/schemas/TunnelState" },
+                    "config": { "$ref": "#/components/schemas/RuntimeConfigView" },
                     "moses": {
                       "type": "object",
                       "properties": {
@@ -68,6 +69,98 @@
           },
           "403": {
             "description": "Tenant mismatch",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tunnel/config": {
+      "get": {
+        "operationId": "getTunnelConfig",
+        "summary": "Get the connector runtime configuration",
+        "description": "Returns the secret-free runtime-configuration view: booleans authKeyConfigured / edgeURLConfigured, the resolved edgeURL and hostname. The Tailscale auth key is NEVER returned.",
+        "responses": {
+          "200": {
+            "description": "Runtime configuration view",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "config": { "$ref": "#/components/schemas/RuntimeConfigView" },
+                    "tunnel": { "$ref": "#/components/schemas/TunnelState" }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Tenant mismatch",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "setTunnelConfig",
+        "summary": "Configure the connector at runtime",
+        "description": "Persists the connector's runtime configuration so a deployed connector can be (re)configured from its control panel without a Helm redeploy. The body is merged: only the fields supplied are updated; absent fields keep their persisted value. The persisted config is stored mode 0600 on the connector's own volume and the auth key is never echoed back. Validates that edgeURL, when supplied, is an absolute URL.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RuntimeConfigRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Configuration persisted; returns the secret-free view",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "config": { "$ref": "#/components/schemas/RuntimeConfigView" },
+                    "tunnel": { "$ref": "#/components/schemas/TunnelState" }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body (malformed JSON or non-absolute edgeURL)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "403": {
+            "description": "Tenant mismatch",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration could not be persisted",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/Error" }
@@ -195,6 +288,46 @@
           "tailnet": {
             "type": "string",
             "description": "Tailnet name the connector joined."
+          }
+        }
+      },
+      "RuntimeConfigView": {
+        "type": "object",
+        "description": "Secret-free view of the connector's runtime configuration. Reports whether the auth key and edge URL are configured without ever exposing the auth key.",
+        "properties": {
+          "authKeyConfigured": {
+            "type": "boolean",
+            "description": "Whether a Tailscale auth key is resolvable (from the persisted file or the deploy-time env). The key itself is never returned."
+          },
+          "edgeURLConfigured": {
+            "type": "boolean",
+            "description": "Whether an in-cluster Moses edge URL is resolvable."
+          },
+          "edgeURL": {
+            "type": "string",
+            "description": "The resolved Moses edge URL (not a secret)."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "The resolved desired tailnet node hostname (optional; may be empty)."
+          }
+        }
+      },
+      "RuntimeConfigRequest": {
+        "type": "object",
+        "description": "Partial runtime configuration. The request is merged into the persisted config — only the fields present are updated. The auth key is write-only: it is accepted but never returned by any endpoint.",
+        "properties": {
+          "tsAuthKey": {
+            "type": "string",
+            "description": "Tailscale auth key. SECRET — write-only. Omit (or send blank) to keep the current key."
+          },
+          "edgeURL": {
+            "type": "string",
+            "description": "Absolute URL of the in-cluster Moses edge, e.g. http://moses-gateway.moses.svc.cluster.local."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "Optional desired tailnet node hostname. An explicit empty string lets tsnet pick."
           }
         }
       },

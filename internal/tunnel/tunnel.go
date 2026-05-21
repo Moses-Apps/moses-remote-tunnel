@@ -89,7 +89,6 @@ type State struct {
 // and the reverse-proxy HTTP server bound to the Funnel listener. All
 // exported methods are safe for concurrent use.
 type Manager struct {
-	cfg     Config
 	newFunc func() Funneler // injectable for tests; defaults to tsnet impl
 
 	// opMu serializes Enable/Disable end to end so a bring-up and a
@@ -98,12 +97,20 @@ type Manager struct {
 	opMu sync.Mutex
 
 	mu       sync.Mutex
+	cfg      Config // effective config; refreshed at runtime via SetConfig
 	enabled  bool   // user intent: should the tunnel be up?
 	running  bool   // actual: is the Funnel listener accepting?
 	public   string // resolved public URL while running
 	tailnet  string // resolved tailnet name while running
 	funneler Funneler
 	srv      *http.Server
+
+	// persistEnabled, when non-nil, is invoked with the user's on/off intent
+	// whenever Enable/Disable changes it. main.go wires this to the
+	// persisted runtime-config file so a pod restart can resume a tunnel a
+	// human already consented to. Kept as a hook so the tunnel package stays
+	// I/O-free and unit-testable. Invoked OUTSIDE m.mu.
+	persistEnabled func(bool)
 }
 
 // NewManager builds a Manager from cfg. The tsnet-backed Funneler is created
@@ -123,9 +130,44 @@ func (m *Manager) WithFunneler(f func() Funneler) *Manager {
 	return m
 }
 
+// WithEnablePersister registers a callback invoked with the user's on/off
+// intent every time Enable/Disable changes it. main.go wires this to the
+// persisted runtime-config file. The callback runs outside the Manager's
+// mutex; it must be safe for concurrent use.
+func (m *Manager) WithEnablePersister(fn func(bool)) *Manager {
+	m.mu.Lock()
+	m.persistEnabled = fn
+	m.mu.Unlock()
+	return m
+}
+
+// SetConfig replaces the Manager's effective Config at runtime. It is
+// mutex-guarded so a subsequent Enable observes the new wiring — this is what
+// lets a deployed connector be reconfigured from its control panel without a
+// Helm redeploy.
+//
+// SetConfig does NOT tear down a running tunnel: a live tunnel keeps the
+// config it was started with until the next Disable/Enable cycle. The caller
+// (the control panel) is expected to surface that to the user.
+func (m *Manager) SetConfig(cfg Config) {
+	m.mu.Lock()
+	m.cfg = cfg
+	m.mu.Unlock()
+}
+
+// EffectiveConfig returns a copy of the Manager's current effective Config.
+// The copy carries the auth key — callers MUST NOT log or echo it.
+func (m *Manager) EffectiveConfig() Config {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cfg
+}
+
 // Configured reports whether the manager has the minimum wiring to come up:
 // an auth key and an edge URL. Used by the boot auto-start probe.
 func (m *Manager) Configured() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return strings.TrimSpace(m.cfg.AuthKey) != "" && strings.TrimSpace(m.cfg.EdgeURL) != ""
 }
 
@@ -168,6 +210,7 @@ func (m *Manager) Enable(ctx context.Context) error {
 	}
 	f := m.newFunc()
 	cfg := m.cfg
+	persist := m.persistEnabled
 	m.funneler = f
 	m.enabled = true
 	m.mu.Unlock()
@@ -205,6 +248,14 @@ func (m *Manager) Enable(ctx context.Context) error {
 	m.srv = srv
 	m.mu.Unlock()
 
+	// Persist the on intent OUTSIDE m.mu so a pod restart resumes a tunnel
+	// the user already consented to. Only after a successful bring-up — a
+	// failed Enable above never reaches here, so a broken config is not
+	// recorded as "should be on".
+	if persist != nil {
+		persist(true)
+	}
+
 	go func() {
 		log.Printf("tunnel: reverse proxy serving Funnel traffic -> %s (public %s)", cfg.EdgeURL, publicURL)
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -215,13 +266,27 @@ func (m *Manager) Enable(ctx context.Context) error {
 }
 
 // Disable stops the reverse proxy and tears the tsnet node down. Idempotent.
-// State is in-memory only (CHAT-t5d1u.6): a pod restart re-reads the env and
-// the auto-start probe decides whether to come back up.
+// It records the user's OFF intent via the persist hook so a pod restart does
+// NOT resume the tunnel.
 //
 // opMu (see Enable) means a Disable issued while an Enable is still inside
 // f.Start() waits for that Enable to complete, then tears the fully-formed
 // tunnel down — so a "disable" is never silently lost to a racing bring-up.
 func (m *Manager) Disable(ctx context.Context) error {
+	return m.teardown(ctx, true)
+}
+
+// Shutdown tears the tunnel down for process shutdown WITHOUT recording an
+// OFF intent. The persisted enabled flag is left untouched so a pod restart
+// resumes a tunnel the user had on. main.go calls this on SIGTERM/SIGINT.
+func (m *Manager) Shutdown(ctx context.Context) error {
+	return m.teardown(ctx, false)
+}
+
+// teardown is the shared tear-down path for Disable (user intent) and
+// Shutdown (process exit). persistOff selects whether the OFF intent is
+// recorded.
+func (m *Manager) teardown(ctx context.Context, persistOff bool) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
@@ -229,12 +294,17 @@ func (m *Manager) Disable(ctx context.Context) error {
 	m.enabled = false
 	srv := m.srv
 	f := m.funneler
+	persist := m.persistEnabled
 	m.srv = nil
 	m.funneler = nil
 	m.running = false
 	m.public = ""
 	m.tailnet = ""
 	m.mu.Unlock()
+
+	if persistOff && persist != nil {
+		persist(false)
+	}
 
 	var firstErr error
 	if srv != nil {

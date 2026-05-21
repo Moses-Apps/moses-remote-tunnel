@@ -53,6 +53,10 @@
             <span class="badge" id="badge">unknown</span>
           </div>
           <div class="row">
+            <span class="label">Configured</span>
+            <span class="badge" id="config-badge">unknown</span>
+          </div>
+          <div class="row">
             <span class="label">Provider</span>
             <span class="value mono" id="provider">&mdash;</span>
           </div>
@@ -61,6 +65,40 @@
             <span class="value mono" id="tailnet">&mdash;</span>
           </div>
         </div>
+      </section>
+
+      <!-- Connector configuration ------------------------------------------- -->
+      <section class="card" id="config-card">
+        <h2>Configuration</h2>
+        <p class="note-text" id="config-hint">
+          Configure the connector here &mdash; no redeploy needed. Settings are
+          stored privately on the connector's own volume. The auth key is
+          write-only: it is saved but never shown back.
+        </p>
+        <form class="config-form" id="config-form">
+          <label class="field">
+            <span class="field-label">Tailscale auth key</span>
+            <input type="password" id="cfg-authkey" name="authkey"
+                   autocomplete="off" spellcheck="false"
+                   placeholder="tskey-auth-&hellip; (leave blank to keep current)">
+          </label>
+          <label class="field">
+            <span class="field-label">Edge URL</span>
+            <input type="text" id="cfg-edgeurl" name="edgeurl"
+                   autocomplete="off" spellcheck="false"
+                   placeholder="http://moses-gateway.moses.svc.cluster.local">
+          </label>
+          <label class="field">
+            <span class="field-label">Hostname <span class="field-opt">(optional)</span></span>
+            <input type="text" id="cfg-hostname" name="hostname"
+                   autocomplete="off" spellcheck="false"
+                   placeholder="desktop-1">
+          </label>
+          <div class="config-actions">
+            <button class="btn-toggle" id="btn-save-config" type="submit">Save</button>
+            <span class="config-msg" id="config-msg" hidden></span>
+          </div>
+        </form>
       </section>
 
       <!-- Public URL + QR --------------------------------------------------- -->
