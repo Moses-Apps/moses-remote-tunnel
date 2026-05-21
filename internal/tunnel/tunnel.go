@@ -59,6 +59,12 @@ type Config struct {
 	// ingress-controller service URL that owns the /apps route. Inbound
 	// Funnel traffic is reverse-proxied here.
 	EdgeURL string
+	// ExposureScope selects how much of the platform the tunnel exposes:
+	// ScopePlatform (default — the whole platform) or ScopeApp (one app).
+	ExposureScope string
+	// AppPathPrefix is the /apps/<tenant>/<slug>/ prefix of the single app
+	// to expose under ScopeApp. Ignored for ScopePlatform.
+	AppPathPrefix string
 }
 
 // Funneler abstracts the tsnet node so the Manager can be unit-tested
@@ -69,9 +75,29 @@ type Funneler interface {
 	// public URL (https://<node>.<tailnet>.ts.net), the tailnet name, and
 	// a listener for inbound Funnel connections. It must block until the
 	// node is Running.
+	//
+	// When cfg.AuthKey is empty Start expects the node to already be
+	// authenticated from persisted state (the interactive-auth path runs
+	// BeginAuth first). A still-unauthenticated node makes Start return an
+	// error rather than block forever.
 	Start(ctx context.Context, cfg Config) (publicURL, tailnet string, ln net.Listener, err error)
 	// Close tears the node down.
 	Close() error
+}
+
+// InteractiveAuthenticator is an optional Funneler capability: a tsnet node
+// brought up WITHOUT a pre-set auth key surfaces a login URL the user opens in
+// a browser to authorize the node once. The production tsnetFunneler
+// implements this; fakes that do not implement it disable the interactive
+// path (the auth-key path still works).
+type InteractiveAuthenticator interface {
+	// BeginAuth starts the node non-blocking (no pre-set auth key) and kicks
+	// off interactive login. It returns once the node is started; the caller
+	// polls AuthSnapshot for the login URL and completion.
+	BeginAuth(ctx context.Context, cfg Config) error
+	// AuthSnapshot reports the current interactive-login state — the login
+	// URL, the backend state, and whether the node is authenticated yet.
+	AuthSnapshot(ctx context.Context) AuthState
 }
 
 // State is an immutable, secret-free snapshot of the tunnel for the
@@ -83,6 +109,32 @@ type State struct {
 	PublicURL string `json:"publicURL"`
 	Provider  string `json:"provider"`
 	Tailnet   string `json:"tailnet"`
+	// ExposureScope reflects the scope the running tunnel was started with
+	// (ScopePlatform or ScopeApp). Empty before the first Enable.
+	ExposureScope string `json:"exposureScope,omitempty"`
+	// AppPathPrefix is the app subtree the running tunnel forwards when
+	// ExposureScope is ScopeApp. Empty otherwise.
+	AppPathPrefix string `json:"appPathPrefix,omitempty"`
+}
+
+// AuthState is a secret-free snapshot of an in-progress interactive Tailscale
+// login. It carries the login URL the user must visit — that URL is NOT a
+// secret (it is a one-time, account-scoped authorization link), so it is safe
+// to surface in the control panel. The auth key is never part of this struct.
+type AuthState struct {
+	// InProgress is true while an interactive login has been started and the
+	// node is not yet authenticated.
+	InProgress bool `json:"inProgress"`
+	// AuthURL is the https://login.tailscale.com/... URL the user opens to
+	// authorize this node in their Tailscale account. Empty until tsnet has
+	// produced one.
+	AuthURL string `json:"authURL"`
+	// BackendState mirrors tsnet's ipn backend state string ("NeedsLogin",
+	// "Starting", "Running", …) so the panel can show progress.
+	BackendState string `json:"backendState"`
+	// Authenticated is true once the node has a node key and is past login —
+	// the user has completed the browser authorization.
+	Authenticated bool `json:"authenticated"`
 }
 
 // Manager owns the lifecycle of the tunnel: enable/disable, the tsnet node,
@@ -96,14 +148,21 @@ type Manager struct {
 	// status snapshot stays non-blocking even during a slow Enable.
 	opMu sync.Mutex
 
-	mu       sync.Mutex
-	cfg      Config // effective config; refreshed at runtime via SetConfig
-	enabled  bool   // user intent: should the tunnel be up?
-	running  bool   // actual: is the Funnel listener accepting?
-	public   string // resolved public URL while running
-	tailnet  string // resolved tailnet name while running
-	funneler Funneler
-	srv      *http.Server
+	mu        sync.Mutex
+	cfg       Config // effective config; refreshed at runtime via SetConfig
+	enabled   bool   // user intent: should the tunnel be up?
+	running   bool   // actual: is the Funnel listener accepting?
+	public    string // resolved public URL while running
+	tailnet   string // resolved tailnet name while running
+	runScope  string // exposure scope the running tunnel was started with
+	runPrefix string // app path prefix the running tunnel forwards (ScopeApp)
+	funneler  Funneler
+	srv       *http.Server
+
+	// authFunneler holds a funneler created for an in-progress interactive
+	// login (BeginInteractiveAuth). It is promoted to funneler once the user
+	// finishes the browser authorization and the tunnel is enabled.
+	authFunneler Funneler
 
 	// persistEnabled, when non-nil, is invoked with the user's on/off intent
 	// whenever Enable/Disable changes it. main.go wires this to the
@@ -163,12 +222,26 @@ func (m *Manager) EffectiveConfig() Config {
 	return m.cfg
 }
 
-// Configured reports whether the manager has the minimum wiring to come up:
-// an auth key and an edge URL. Used by the boot auto-start probe.
+// Configured reports whether the manager has the minimum auth-key wiring to
+// come up: a pre-set auth key AND an edge URL. This is the strict historical
+// contract — the boot auto-start probe uses it so a fresh deploy with neither
+// an auth key nor a prior interactive authorization never exposes anything.
+//
+// The interactive-auth path does NOT satisfy Configured() (there is no auth
+// key); it is gated by AuthSnapshot().Authenticated instead — see EnableReady.
 func (m *Manager) Configured() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return strings.TrimSpace(m.cfg.AuthKey) != "" && strings.TrimSpace(m.cfg.EdgeURL) != ""
+}
+
+// EdgeConfigured reports whether an edge URL is wired (from either layer).
+// The interactive-auth flow needs the edge URL before it can enable, even
+// though it has no auth key.
+func (m *Manager) EdgeConfigured() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return strings.TrimSpace(m.cfg.EdgeURL) != ""
 }
 
 // Status returns a secret-free snapshot for the /api/v1/status endpoint.
@@ -176,27 +249,43 @@ func (m *Manager) Status() State {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return State{
-		Enabled:   m.enabled,
-		Running:   m.running,
-		PublicURL: m.public,
-		Provider:  Provider,
-		Tailnet:   m.tailnet,
+		Enabled:       m.enabled,
+		Running:       m.running,
+		PublicURL:     m.public,
+		Provider:      Provider,
+		Tailnet:       m.tailnet,
+		ExposureScope: m.runScope,
+		AppPathPrefix: m.runPrefix,
 	}
 }
 
-// ErrNotConfigured is returned by Enable when TS_AUTHKEY or MOSES_EDGE_URL is
-// missing — the tunnel cannot come up without both.
-var ErrNotConfigured = errors.New("tunnel not configured: TS_AUTHKEY and MOSES_EDGE_URL are both required")
+// ErrNotConfigured is returned by Enable when neither an auth key nor a
+// completed interactive authorization is available, or when MOSES_EDGE_URL is
+// missing — the tunnel cannot come up without an edge URL and a way to
+// authenticate the node.
+var ErrNotConfigured = errors.New("tunnel not configured: an edge URL plus either a Tailscale auth key or a completed interactive login is required")
+
+// ErrAuthIncomplete is returned by Enable when an interactive login was begun
+// but the user has not yet finished authorizing the node in their browser.
+// Enabling now would block on tsnet's Up(); the caller should instead poll
+// AuthSnapshot and retry once the node is authenticated.
+var ErrAuthIncomplete = errors.New("interactive Tailscale login not finished: open the login URL and authorize the node, then enable again")
 
 // Enable starts the Funnel listener and the reverse proxy. Idempotent: a
 // second call while already running is a no-op. The auth key is handed to
 // tsnet and never surfaces in the returned error or anywhere else.
 //
+// Enable accepts EITHER of two authentication paths:
+//   - an auth key is configured (the historical path) — a fresh funneler is
+//     built and tsnet joins the tailnet with the key; OR
+//   - an interactive login was completed (BeginInteractiveAuth) — the funneler
+//     that already holds the authenticated node is promoted and reused.
+//
 // opMu is held for the whole operation so a concurrent Disable (or a second
 // Enable) cannot interleave with the slow f.Start() below — a Disable issued
 // mid-bring-up waits, then tears the finished tunnel cleanly back down.
 func (m *Manager) Enable(ctx context.Context) error {
-	if !m.Configured() {
+	if !m.EdgeConfigured() {
 		return ErrNotConfigured
 	}
 
@@ -208,9 +297,34 @@ func (m *Manager) Enable(ctx context.Context) error {
 		m.mu.Unlock()
 		return nil
 	}
-	f := m.newFunc()
 	cfg := m.cfg
 	persist := m.persistEnabled
+	// Reuse the funneler from a completed interactive login when present,
+	// otherwise build a fresh one for the auth-key path.
+	var f Funneler
+	if m.authFunneler != nil {
+		// An interactive login is in flight — promote it ONLY if the user has
+		// finished authorizing the node. Promoting an unauthenticated node
+		// would make f.Start()'s Up() block indefinitely.
+		af := m.authFunneler
+		if auth, ok := af.(InteractiveAuthenticator); ok {
+			if !auth.AuthSnapshot(ctx).Authenticated {
+				m.enabled = false
+				m.mu.Unlock()
+				return ErrAuthIncomplete
+			}
+		}
+		f = af
+		m.authFunneler = nil
+	} else {
+		// No interactive funneler. Build a fresh one: with an auth key tsnet
+		// joins the tailnet with it; with no auth key tsnet reuses a node
+		// already authenticated from persisted state (the interactive flow
+		// stores the node creds in the PVC, so a pod restart resumes with no
+		// key). A genuinely unauthenticated, key-less node would make Up()
+		// block — callers on the boot-resume path pass a context deadline.
+		f = m.newFunc()
+	}
 	m.funneler = f
 	m.enabled = true
 	m.mu.Unlock()
@@ -228,7 +342,7 @@ func (m *Manager) Enable(ctx context.Context) error {
 		return err
 	}
 
-	proxy, err := newEdgeProxy(cfg.EdgeURL)
+	proxy, err := newScopedEdgeProxy(cfg)
 	if err != nil {
 		_ = ln.Close()
 		_ = f.Close()
@@ -245,6 +359,12 @@ func (m *Manager) Enable(ctx context.Context) error {
 	m.running = true
 	m.public = publicURL
 	m.tailnet = tailnet
+	m.runScope = NormalizeScope(cfg.ExposureScope)
+	if m.runScope == ScopeApp {
+		m.runPrefix = NormalizeAppPathPrefix(cfg.AppPathPrefix)
+	} else {
+		m.runPrefix = ""
+	}
 	m.srv = srv
 	m.mu.Unlock()
 
@@ -294,12 +414,18 @@ func (m *Manager) teardown(ctx context.Context, persistOff bool) error {
 	m.enabled = false
 	srv := m.srv
 	f := m.funneler
+	// An interactive login that never reached Enable also has a live tsnet
+	// node — tear it down too so a Disable cleans up an abandoned auth.
+	authF := m.authFunneler
 	persist := m.persistEnabled
 	m.srv = nil
 	m.funneler = nil
+	m.authFunneler = nil
 	m.running = false
 	m.public = ""
 	m.tailnet = ""
+	m.runScope = ""
+	m.runPrefix = ""
 	m.mu.Unlock()
 
 	if persistOff && persist != nil {
@@ -312,12 +438,92 @@ func (m *Manager) teardown(ctx context.Context, persistOff bool) error {
 			firstErr = err
 		}
 	}
+	// srv.Shutdown above already closed the Funnel listener. A Funneler.Close
+	// that then closes the same listener legitimately reports net.ErrClosed
+	// ("use of closed network connection") — that is the expected outcome of
+	// an orderly teardown, not a failure, so it is filtered out.
 	if f != nil {
-		if err := f.Close(); err != nil && firstErr == nil {
+		if err := f.Close(); err != nil && !errors.Is(err, net.ErrClosed) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if authF != nil {
+		if err := authF.Close(); err != nil && !errors.Is(err, net.ErrClosed) && firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
+}
+
+// ErrInteractiveAuthUnsupported is returned by BeginInteractiveAuth when the
+// active Funneler does not implement InteractiveAuthenticator (only happens
+// with a test fake that opts out — the production tsnetFunneler supports it).
+var ErrInteractiveAuthUnsupported = errors.New("interactive Tailscale auth is not supported by this funneler")
+
+// BeginInteractiveAuth starts a tsnet node WITHOUT a pre-set auth key and
+// kicks off Tailscale's interactive login. The connector then surfaces the
+// login URL (https://login.tailscale.com/...) which the user opens in a
+// browser to authorize the node ONCE — tsnet persists the node creds in the
+// state directory so a later Enable (and pod restarts) need no key.
+//
+// It is a no-op when the tunnel is already running or an interactive login is
+// already in progress. The created funneler is parked in m.authFunneler and
+// promoted by the next Enable.
+func (m *Manager) BeginInteractiveAuth(ctx context.Context) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	m.mu.Lock()
+	if m.running {
+		m.mu.Unlock()
+		return nil // already up — nothing to authorize
+	}
+	if m.authFunneler != nil {
+		m.mu.Unlock()
+		return nil // a login is already in progress
+	}
+	cfg := m.cfg
+	cfg.AuthKey = "" // interactive login must NOT use a pre-set key
+	f := m.newFunc()
+	m.mu.Unlock()
+
+	auth, ok := f.(InteractiveAuthenticator)
+	if !ok {
+		_ = f.Close()
+		return ErrInteractiveAuthUnsupported
+	}
+	if err := auth.BeginAuth(ctx, cfg); err != nil {
+		_ = f.Close()
+		return err
+	}
+
+	m.mu.Lock()
+	m.authFunneler = f
+	m.mu.Unlock()
+	return nil
+}
+
+// AuthSnapshot reports the current interactive-login state — the login URL,
+// the backend state, and whether the node is authenticated. It returns a
+// zero AuthState (InProgress=false) when no interactive login is active.
+func (m *Manager) AuthSnapshot(ctx context.Context) AuthState {
+	m.mu.Lock()
+	f := m.authFunneler
+	running := m.running
+	m.mu.Unlock()
+
+	// Once the tunnel is running the node is, by definition, authenticated.
+	if running {
+		return AuthState{Authenticated: true, BackendState: "Running"}
+	}
+	if f == nil {
+		return AuthState{}
+	}
+	auth, ok := f.(InteractiveAuthenticator)
+	if !ok {
+		return AuthState{}
+	}
+	return auth.AuthSnapshot(ctx)
 }
 
 // newEdgeProxy builds a reverse proxy to the Moses edge.
@@ -360,4 +566,76 @@ func newEdgeProxy(edgeURL string) (*httputil.ReverseProxy, error) {
 			_, _ = w.Write([]byte(`{"error":"edge_unreachable","code":"E_EDGE_UNREACHABLE"}`))
 		},
 	}, nil
+}
+
+// platformAPIAllowPrefixes is the minimal Moses platform-API subset a deployed
+// app legitimately needs at runtime. Under ScopeApp the connector forwards
+// these in addition to the app's own /apps/<tenant>/<slug>/ subtree:
+//   - /api/v1/apps/...    — the per-app data/state API the app calls;
+//   - /api/v1/browser-logs — the browser-logger sink (BLF-J).
+//
+// Everything else (the login UI at /, /auth, admin APIs, other tenants'
+// /apps subtrees) is 404'd at the connector and never reaches the edge.
+var platformAPIAllowPrefixes = []string{
+	"/api/v1/apps/",
+	"/api/v1/browser-logs",
+}
+
+// newScopedEdgeProxy builds the inbound handler for the Funnel listener. For
+// ScopePlatform it returns the plain edge reverse proxy (the whole platform is
+// reachable — the historical behaviour). For ScopeApp it wraps that proxy in a
+// path filter that forwards ONLY the designated app's subtree plus the minimal
+// platform-API subset; every other path is answered with a 404 AT THE
+// CONNECTOR, so the edge never sees it.
+//
+// SECURITY: scoped or not, traffic still goes through the Moses edge — the
+// gateway ForwardAuth and per-app access-mode checks stay enforced. The scope
+// filter NARROWS what is reachable; it never bypasses platform auth.
+func newScopedEdgeProxy(cfg Config) (http.Handler, error) {
+	proxy, err := newEdgeProxy(cfg.EdgeURL)
+	if err != nil {
+		return nil, err
+	}
+	if NormalizeScope(cfg.ExposureScope) != ScopeApp {
+		return proxy, nil
+	}
+
+	prefix := NormalizeAppPathPrefix(cfg.AppPathPrefix)
+	if prefix == "" || prefix == "/" {
+		// ScopeApp with no app designated cannot be enforced — refuse rather
+		// than silently exposing the whole platform.
+		return nil, errors.New("exposureScope is \"app\" but no app path prefix is set — designate an app's /apps/<tenant>/<slug>/ path")
+	}
+
+	log.Printf("tunnel: reverse proxy SCOPED to app %s (+ %v); all other paths are 404 at the connector", prefix, platformAPIAllowPrefixes)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if pathAllowedForApp(r.URL.Path, prefix) {
+			proxy.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"not_in_app_scope","code":"E_NOT_IN_APP_SCOPE"}`))
+	}), nil
+}
+
+// pathAllowedForApp decides whether an inbound request path is forwarded to
+// the edge under ScopeApp. The designated app's prefix is matched both with
+// and without its trailing slash (so the bare /apps/<tenant>/<slug> redirect
+// target is reachable). Pure — no I/O — so it is trivially testable.
+func pathAllowedForApp(reqPath, appPrefix string) bool {
+	// The app's own subtree, e.g. /apps/acme/notes/ and everything under it,
+	// plus the bare /apps/acme/notes (the edge issues the trailing-slash
+	// redirect itself).
+	bare := strings.TrimSuffix(appPrefix, "/")
+	if reqPath == bare || strings.HasPrefix(reqPath, appPrefix) {
+		return true
+	}
+	// The minimal platform-API subset a deployed app needs.
+	for _, p := range platformAPIAllowPrefixes {
+		if reqPath == p || strings.HasPrefix(reqPath, p) {
+			return true
+		}
+	}
+	return false
 }

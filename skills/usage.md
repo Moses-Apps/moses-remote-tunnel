@@ -13,28 +13,62 @@ it like a scaffold to fill in.
 
 ## ⚠️ Before you touch the tunnel
 
-Enabling the tunnel exposes **the entire platform** — every workspace, app,
-and admin page — to the public internet. Treat enable/disable as a
-security-sensitive action. The tunnel is opt-in: it never auto-enables on a
-fresh deploy unless `MOSES_TUNNEL_AUTOSTART` is set.
+Enabling the tunnel exposes part of the platform to the public internet. The
+**exposure scope** governs how much:
+
+- `platform` (default) — the **entire platform**: every workspace, app, and
+  admin page. Anyone with the URL hits the Moses login.
+- `app` — **one designated deployed app** only (`/apps/<tenant>/<slug>/`),
+  plus the minimal platform-API subset a deployed app needs
+  (`/api/v1/apps/...`, `/api/v1/browser-logs`). Every other path is `404`'d at
+  the connector. `app` scope works cleanly for a public-access, self-contained
+  app; a `tenant`/`restricted` app still needs the platform login (not exposed
+  in `app` scope) and may not fully work.
+
+Treat enable/disable as a security-sensitive action. The tunnel is opt-in: it
+never auto-enables on a fresh deploy unless `MOSES_TUNNEL_AUTOSTART` is set (or
+the persisted file records `enabled: true`).
+
+Scoped or not, traffic always goes through the Moses edge — the gateway
+ForwardAuth and per-app access checks stay enforced. Scoping narrows what is
+reachable; it never bypasses platform auth.
 
 ## Control endpoints
 
 All under `MOSES_BASE_PATH` (bare path when unset):
 
-- `GET  /api/v1/status` — `{ enabled, running, publicURL, provider, tailnet }`
-  plus a secret-free `config` view. Never returns the auth key.
+- `GET  /api/v1/status` — `{ enabled, running, publicURL, provider, tailnet,
+  exposureScope, appPathPrefix }` plus a secret-free `config` view. Never
+  returns the auth key.
 - `GET  /api/v1/tunnel/config` — `{ authKeyConfigured, edgeURLConfigured,
-  edgeURL, hostname }`. Never returns the auth key.
-- `POST /api/v1/tunnel/config` — persist runtime config; body
-  `{ tsAuthKey?, edgeURL?, hostname? }`, merged (only supplied fields update).
+  edgeURL, hostname, exposureScope, appPathPrefix }`. Never returns the key.
+- `POST /api/v1/tunnel/config` — persist runtime config; body `{ tsAuthKey?,
+  edgeURL?, hostname?, exposureScope?, appPathPrefix? }`, merged (only supplied
+  fields update). `exposureScope` must be `platform` or `app`; `app` scope
+  requires an `/apps/...` `appPathPrefix` or the save is rejected `400`.
 - `POST /api/v1/tunnel/enable` — start the Funnel + reverse proxy. Idempotent.
 - `POST /api/v1/tunnel/disable` — stop them. Idempotent.
+- `GET  /api/v1/tunnel/edge-detect` — auto-detect the in-cluster edge URL
+  (`{ detected, source, edgeURL, label }`); a platform-injected
+  `MOSES_EDGE_URL` wins, otherwise well-known gateway/ingress DNS is probed.
+- `POST /api/v1/tunnel/auth/start` — begin **interactive** Tailscale login: a
+  tsnet node is started with no pre-set auth key and a login URL is surfaced.
+- `GET  /api/v1/tunnel/auth/status` — poll the interactive-login state
+  (`{ inProgress, authURL, backendState, authenticated }`).
 - `GET  /health`, `GET /api/openapi.json` — probe + discovery hook.
 
-The mutating endpoints (`config` POST, `enable`, `disable`) enforce the tenant
-cross-check; a mismatched `X-Moses-Tenant-ID` returns 403 before anything is
-touched.
+The mutating + diagnostic endpoints enforce the tenant cross-check; a
+mismatched `X-Moses-Tenant-ID` returns 403 before anything is touched.
+
+## Interactive Tailscale auth (no key to paste)
+
+A tsnet node started **without** a pre-set `AuthKey` surfaces a login URL.
+`auth/start` does exactly that and runs `LocalClient().StartLoginInteractive`;
+the user opens the `https://login.tailscale.com/...` URL once, authorizes the
+node, and tsnet persists the node creds in the state dir (PVC) — so the
+authorization survives pod restarts. The auth-key path stays available as an
+Advanced fallback. `Enable` reuses the authenticated node; it returns
+`ErrAuthIncomplete` (`409`) if called before the user finishes.
 
 ## Runtime configuration (no redeploy)
 

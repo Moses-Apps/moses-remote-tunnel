@@ -25,103 +25,198 @@
     </header>
 
     <main class="main" id="main">
-      <!-- WARNING: exposing the whole platform ------------------------------- -->
-      <section class="card card-warning" id="warning">
-        <h2>Before you enable</h2>
-        <p class="warn-text">
-          Enabling remote access exposes <strong>the entire Moses platform</strong>
-          &mdash; every workspace, app, and admin page &mdash; to the public
-          internet. Anyone who reaches the public URL hits your login screen.
-          Only enable this when you understand and accept that exposure.
-        </p>
-        <p class="note-text">
-          Set up your AI-provider OAuth (Claude, Codex, Gemini&hellip;) from the
-          <strong>local install</strong>, not over the tunnel &mdash; provider
-          login flows expect a loopback redirect.
-        </p>
-      </section>
+      <p class="loading" id="loading">Connecting to the connector&hellip;</p>
+      <p class="error" id="error" hidden></p>
 
-      <!-- Tunnel status ----------------------------------------------------- -->
-      <section class="card">
-        <h2>Tunnel Status</h2>
-        <p class="loading" id="loading">Connecting to the connector&hellip;</p>
-        <p class="error" id="error" hidden></p>
-
-        <div class="status" id="status" hidden>
-          <div class="row">
-            <span class="label">State</span>
+      <!-- Tunnel status summary --------------------------------------------- -->
+      <section class="card status-card" id="status-card" hidden>
+        <div class="status-head">
+          <div>
+            <h2>Status</h2>
             <span class="badge" id="badge">unknown</span>
           </div>
-          <div class="row">
-            <span class="label">Configured</span>
-            <span class="badge" id="config-badge">unknown</span>
-          </div>
-          <div class="row">
-            <span class="label">Provider</span>
-            <span class="value mono" id="provider">&mdash;</span>
-          </div>
-          <div class="row">
-            <span class="label">Tailnet</span>
-            <span class="value mono" id="tailnet">&mdash;</span>
-          </div>
+          <button class="btn-toggle" id="btn-toggle" type="button" disabled>Enable</button>
         </div>
+        <p class="toggle-text" id="toggle-text">Remote access is off</p>
+        <p class="action-error" id="action-error" hidden></p>
       </section>
 
-      <!-- Connector configuration ------------------------------------------- -->
-      <section class="card" id="config-card">
-        <h2>Configuration</h2>
-        <p class="note-text" id="config-hint">
-          Configure the connector here &mdash; no redeploy needed. Settings are
-          stored privately on the connector's own volume. The auth key is
-          write-only: it is saved but never shown back.
-        </p>
-        <form class="config-form" id="config-form">
-          <label class="field">
-            <span class="field-label">Tailscale auth key</span>
-            <input type="password" id="cfg-authkey" name="authkey"
-                   autocomplete="off" spellcheck="false"
-                   placeholder="tskey-auth-&hellip; (leave blank to keep current)">
-          </label>
-          <label class="field">
-            <span class="field-label">Edge URL</span>
-            <input type="text" id="cfg-edgeurl" name="edgeurl"
-                   autocomplete="off" spellcheck="false"
-                   placeholder="http://moses-gateway.moses.svc.cluster.local">
-          </label>
-          <label class="field">
-            <span class="field-label">Hostname <span class="field-opt">(optional)</span></span>
-            <input type="text" id="cfg-hostname" name="hostname"
-                   autocomplete="off" spellcheck="false"
-                   placeholder="desktop-1">
-          </label>
-          <div class="config-actions">
-            <button class="btn-toggle" id="btn-save-config" type="submit">Save</button>
-            <span class="config-msg" id="config-msg" hidden></span>
-          </div>
-        </form>
-      </section>
-
-      <!-- Public URL + QR --------------------------------------------------- -->
+      <!-- Public URL + QR (shown only when online) -------------------------- -->
       <section class="card" id="url-card" hidden>
-        <h2>Public URL</h2>
+        <h2>Your public URL</h2>
         <div class="url-row">
           <a class="url-link mono" id="url-link" target="_blank" rel="noopener noreferrer">&mdash;</a>
           <button class="btn-copy" id="btn-copy" type="button" title="Copy public URL">Copy</button>
         </div>
         <div class="qr-wrap">
           <canvas id="qr" width="200" height="200" aria-label="QR code for the public URL"></canvas>
-          <p class="qr-caption">Scan to open Moses on a phone</p>
+          <p class="qr-caption">Scan to open on a phone</p>
         </div>
       </section>
 
-      <!-- Enable / disable toggle ------------------------------------------- -->
-      <section class="card">
-        <h2>Remote Access</h2>
-        <div class="toggle-row">
-          <span class="toggle-text" id="toggle-text">Remote access is off</span>
-          <button class="btn-toggle" id="btn-toggle" type="button" disabled>Enable</button>
-        </div>
-        <p class="action-error" id="action-error" hidden></p>
+      <!-- ═══ GUIDED SETUP — numbered steps ═══════════════════════════════ -->
+      <section class="card setup-card" id="setup-card" hidden>
+        <h2>Set up remote access</h2>
+        <p class="note-text">
+          Follow these steps in order. Most of it is automatic &mdash; only
+          step&nbsp;2 needs a one-time change in your Tailscale account.
+        </p>
+        <ol class="steps" id="steps">
+
+          <!-- STEP 1 — Connect to Tailscale (interactive auth) -->
+          <li class="step" id="step-1" data-step="1">
+            <div class="step-mark" id="step-1-mark">1</div>
+            <div class="step-body">
+              <h3 class="step-title">Connect to Tailscale</h3>
+              <p class="step-text">
+                The tunnel runs on <a href="https://tailscale.com/" target="_blank" rel="noopener noreferrer">Tailscale</a>,
+                a free private network. Click the button, sign in to Tailscale
+                in the new tab, and approve this connector. You only do this
+                once &mdash; the connector remembers it.
+              </p>
+              <div class="step-actions">
+                <button class="btn-toggle" id="btn-connect-ts" type="button">Connect to Tailscale</button>
+                <a class="auth-link" id="auth-link" href="#" target="_blank" rel="noopener noreferrer" hidden>Open the Tailscale login page</a>
+                <span class="step-status" id="step-1-status"></span>
+              </div>
+              <p class="advanced-toggle"><a href="#" id="adv-auth-toggle">Advanced: use an auth key instead</a></p>
+              <div class="advanced-block" id="adv-auth" hidden>
+                <label class="field">
+                  <span class="field-label">Tailscale auth key</span>
+                  <input type="password" id="cfg-authkey" name="authkey"
+                         autocomplete="off" spellcheck="false"
+                         placeholder="tskey-auth-&hellip; (leave blank to keep current)">
+                </label>
+                <p class="field-hint">
+                  Paste a pre-generated key only if interactive sign-in does
+                  not work for you. The key is saved write-only and never shown back.
+                </p>
+              </div>
+            </div>
+          </li>
+
+          <!-- STEP 2 — Enable Funnel in the Tailscale ACL (irreducible manual) -->
+          <li class="step" id="step-2" data-step="2">
+            <div class="step-mark" id="step-2-mark">2</div>
+            <div class="step-body">
+              <h3 class="step-title">Turn on Funnel in your Tailscale admin</h3>
+              <p class="step-text">
+                Funnel is what makes your tunnel reachable from the public
+                internet. It is <strong>off by default</strong> &mdash; this is
+                the one step the connector cannot do for you.
+              </p>
+              <ol class="manual-list">
+                <li>Open your <a href="https://login.tailscale.com/admin/acls/file" target="_blank" rel="noopener noreferrer">Tailscale admin console &rarr; Access controls</a>.</li>
+                <li>Add a <code>nodeAttrs</code> entry granting the <code>funnel</code> attribute to this connector (or to all your nodes).</li>
+                <li>Save the ACL file.</li>
+              </ol>
+              <p class="step-text">
+                Full instructions:
+                <a href="https://tailscale.com/kb/1223/funnel" target="_blank" rel="noopener noreferrer">Tailscale Funnel guide</a>
+                and the
+                <a href="https://tailscale.com/kb/1337/acl-syntax#node-attributes" target="_blank" rel="noopener noreferrer">ACL node-attributes reference</a>.
+              </p>
+              <div class="step-actions">
+                <label class="check-confirm">
+                  <input type="checkbox" id="funnel-confirm">
+                  <span>I have enabled the <code>funnel</code> attribute in my Tailscale ACL</span>
+                </label>
+              </div>
+            </div>
+          </li>
+
+          <!-- STEP 3 — Choose what to expose (Feature A) -->
+          <li class="step" id="step-3" data-step="3">
+            <div class="step-mark" id="step-3-mark">3</div>
+            <div class="step-body">
+              <h3 class="step-title">Choose what to expose</h3>
+              <p class="step-text">Decide how much of Moses the tunnel makes public.</p>
+              <div class="scope-options">
+                <label class="scope-option">
+                  <input type="radio" name="scope" value="platform" id="scope-platform" checked>
+                  <span class="scope-option-body">
+                    <span class="scope-option-title">The whole platform</span>
+                    <span class="scope-option-desc">
+                      Every workspace, app, and admin page. Anyone with the URL
+                      hits your Moses login screen.
+                    </span>
+                  </span>
+                </label>
+                <label class="scope-option">
+                  <input type="radio" name="scope" value="app" id="scope-app">
+                  <span class="scope-option-body">
+                    <span class="scope-option-title">Just one app</span>
+                    <span class="scope-option-desc">
+                      Only one deployed app is reachable; every other path is
+                      blocked at the connector.
+                    </span>
+                  </span>
+                </label>
+              </div>
+              <div class="app-pick" id="app-pick" hidden>
+                <label class="field">
+                  <span class="field-label">App path</span>
+                  <input type="text" id="cfg-apppath" name="apppath"
+                         autocomplete="off" spellcheck="false"
+                         placeholder="/apps/your-tenant/your-app/">
+                </label>
+                <p class="field-hint">
+                  Enter the deployed app's path prefix &mdash; it looks like
+                  <code>/apps/&lt;tenant&gt;/&lt;slug&gt;/</code>. You can copy
+                  it from the app's address inside Moses.
+                </p>
+                <p class="scope-warn" id="scope-warn">
+                  <strong>App scope works cleanly for a self-contained,
+                  public-access app.</strong> If the app needs a Moses login
+                  (a <code>tenant</code> or <code>restricted</code> app), the
+                  login UI is <em>not</em> exposed in app scope, so the app may
+                  not fully work over the tunnel. Use whole-platform scope for
+                  those, or set the app to public access first.
+                </p>
+              </div>
+            </div>
+          </li>
+
+          <!-- STEP 4 — Edge wiring + Enable -->
+          <li class="step" id="step-4" data-step="4">
+            <div class="step-mark" id="step-4-mark">4</div>
+            <div class="step-body">
+              <h3 class="step-title">Review and enable</h3>
+              <p class="step-text">
+                The connector routes traffic to your in-cluster Moses edge.
+                It is detected automatically.
+              </p>
+              <div class="edge-row">
+                <span class="edge-label">Edge</span>
+                <span class="edge-value mono" id="edge-value">detecting&hellip;</span>
+              </div>
+              <p class="advanced-toggle"><a href="#" id="adv-edge-toggle">Advanced: set the edge URL manually</a></p>
+              <div class="advanced-block" id="adv-edge" hidden>
+                <label class="field">
+                  <span class="field-label">Edge URL</span>
+                  <input type="text" id="cfg-edgeurl" name="edgeurl"
+                         autocomplete="off" spellcheck="false"
+                         placeholder="http://moses-gateway.moses.svc.cluster.local">
+                </label>
+                <label class="field">
+                  <span class="field-label">Hostname <span class="field-opt">(optional)</span></span>
+                  <input type="text" id="cfg-hostname" name="hostname"
+                         autocomplete="off" spellcheck="false"
+                         placeholder="auto">
+                  <p class="field-hint">The left-most label of your public URL. Leave blank to auto-name.</p>
+                </label>
+              </div>
+              <div class="step-actions">
+                <button class="btn-toggle" id="btn-save" type="button">Save settings</button>
+                <span class="config-msg" id="config-msg" hidden></span>
+              </div>
+              <p class="step-text final-hint" id="final-hint">
+                When steps 1&ndash;3 are done, use the <strong>Enable</strong>
+                button at the top to bring the tunnel up.
+              </p>
+            </div>
+          </li>
+        </ol>
       </section>
     </main>
   </div>

@@ -317,6 +317,131 @@ func containsAny(s string, subs ...string) bool {
 	return false
 }
 
+// ─── Feature A: exposure scoping ─────────────────────────────────────────
+
+// TestNormalizeScope covers the scope coercion matrix: only "app" maps to
+// ScopeApp; everything else (including "", typos) defaults to ScopePlatform.
+func TestNormalizeScope(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"app", ScopeApp}, {"APP", ScopeApp}, {"  app  ", ScopeApp},
+		{"platform", ScopePlatform}, {"", ScopePlatform},
+		{"whole-platform", ScopePlatform}, {"nonsense", ScopePlatform},
+	}
+	for _, tc := range cases {
+		if got := NormalizeScope(tc.in); got != tc.want {
+			t.Errorf("NormalizeScope(%q): got %q want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestNormalizeAppPathPrefix covers canonicalisation: leading + single
+// trailing slash, an empty input, and a pasted full URL.
+func TestNormalizeAppPathPrefix(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"/apps/acme/notes/", "/apps/acme/notes/"},
+		{"/apps/acme/notes", "/apps/acme/notes/"},
+		{"apps/acme/notes", "/apps/acme/notes/"},
+		{"  /apps/acme/notes//  ", "/apps/acme/notes/"},
+		{"https://node.ts.net/apps/acme/notes/", "/apps/acme/notes/"},
+		{"https://node.ts.net", "/"},
+		{"", ""},
+		{"   ", ""},
+	}
+	for _, tc := range cases {
+		if got := NormalizeAppPathPrefix(tc.in); got != tc.want {
+			t.Errorf("NormalizeAppPathPrefix(%q): got %q want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestEnvConfig_ScopeDefaults: unset MOSES_TUNNEL_SCOPE → ScopePlatform; an
+// explicit "app" + path is read through.
+func TestEnvConfig_ScopeDefaults(t *testing.T) {
+	t.Setenv(EnvScope, "")
+	t.Setenv(EnvAppPath, "")
+	if cfg := EnvConfig(); cfg.ExposureScope != ScopePlatform {
+		t.Errorf("default scope: got %q want %q", cfg.ExposureScope, ScopePlatform)
+	}
+
+	t.Setenv(EnvScope, "app")
+	t.Setenv(EnvAppPath, "/apps/t/x")
+	cfg := EnvConfig()
+	if cfg.ExposureScope != ScopeApp {
+		t.Errorf("env scope: got %q want app", cfg.ExposureScope)
+	}
+	if cfg.AppPathPrefix != "/apps/t/x/" {
+		t.Errorf("env app path: got %q want /apps/t/x/", cfg.AppPathPrefix)
+	}
+}
+
+// TestApplyRuntimeConfig_ScopeFileOverridesEnv: the file layer's scope +
+// app-path override the env layer; an absent scope leaves env (defaulted).
+func TestApplyRuntimeConfig_ScopeFileOverridesEnv(t *testing.T) {
+	env := Config{ExposureScope: ScopePlatform}
+	rc := RuntimeConfig{ExposureScope: strptr("app"), AppPathPrefix: strptr("/apps/t/x")}
+	got := ApplyRuntimeConfig(env, rc)
+	if got.ExposureScope != ScopeApp {
+		t.Errorf("scope: file should override env, got %q", got.ExposureScope)
+	}
+	if got.AppPathPrefix != "/apps/t/x/" {
+		t.Errorf("app path: got %q want /apps/t/x/", got.AppPathPrefix)
+	}
+
+	// An absent scope in the file → env value (always a valid scope).
+	got = ApplyRuntimeConfig(Config{ExposureScope: ScopeApp, AppPathPrefix: "/apps/t/x/"}, RuntimeConfig{})
+	if got.ExposureScope != ScopeApp {
+		t.Errorf("absent file scope should keep env, got %q", got.ExposureScope)
+	}
+
+	// An env with no scope at all still resolves to a valid scope.
+	got = ApplyRuntimeConfig(Config{}, RuntimeConfig{})
+	if got.ExposureScope != ScopePlatform {
+		t.Errorf("empty env scope should default to platform, got %q", got.ExposureScope)
+	}
+}
+
+// TestBuildRuntimeConfigView_CarriesScope: the secret-free view surfaces the
+// resolved scope + app path so the panel can render them.
+func TestBuildRuntimeConfigView_CarriesScope(t *testing.T) {
+	view := BuildRuntimeConfigView(Config{
+		ExposureScope: "app",
+		AppPathPrefix: "/apps/t/x",
+	})
+	if view.ExposureScope != ScopeApp {
+		t.Errorf("view scope: got %q want app", view.ExposureScope)
+	}
+	if view.AppPathPrefix != "/apps/t/x/" {
+		t.Errorf("view app path: got %q want /apps/t/x/", view.AppPathPrefix)
+	}
+}
+
+// TestRuntimeConfig_ScopeRoundTrip: scope + app path survive a save/load.
+func TestRuntimeConfig_ScopeRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := SaveRuntimeConfig(dir, RuntimeConfig{
+		ExposureScope: strptr("app"),
+		AppPathPrefix: strptr("/apps/t/x/"),
+	}); err != nil {
+		t.Fatalf("SaveRuntimeConfig: %v", err)
+	}
+	got, err := LoadRuntimeConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadRuntimeConfig: %v", err)
+	}
+	if got.ExposureScope == nil || *got.ExposureScope != "app" {
+		t.Errorf("scope round-trip: got %v", got.ExposureScope)
+	}
+	if got.AppPathPrefix == nil || *got.AppPathPrefix != "/apps/t/x/" {
+		t.Errorf("app path round-trip: got %v", got.AppPathPrefix)
+	}
+}
+
 // TestBuildPublicURL covers MagicDNS-name normalisation: trailing dot, scheme
 // prefixes, and the empty case.
 func TestBuildPublicURL(t *testing.T) {

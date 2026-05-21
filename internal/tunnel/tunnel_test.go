@@ -154,14 +154,16 @@ func TestManager_EnableIdempotent(t *testing.T) {
 	_ = m.Disable(context.Background())
 }
 
-// TestManager_EnableNotConfigured: without an auth key (or edge URL) Enable
-// fails fast with ErrNotConfigured and never touches the funneler.
+// TestManager_EnableNotConfigured: without an edge URL Enable fails fast with
+// ErrNotConfigured. A missing auth key alone is NOT "not configured" — the
+// node may be authenticated from persisted state or via interactive login —
+// so that case is covered by TestManager_EnableNoAuthKeyNoEdgeStillFails and
+// the interactive-auth tests, not here.
 func TestManager_EnableNotConfigured(t *testing.T) {
 	cases := []struct {
 		name string
 		cfg  Config
 	}{
-		{"no auth key", Config{EdgeURL: "http://edge.local"}},
 		{"no edge url", Config{AuthKey: "k"}},
 		{"neither", Config{}},
 	}
@@ -174,7 +176,24 @@ func TestManager_EnableNotConfigured(t *testing.T) {
 			if m.Configured() {
 				t.Errorf("Configured() should be false for %+v", tc.cfg)
 			}
+			if m.EdgeConfigured() {
+				t.Errorf("EdgeConfigured() should be false for %+v", tc.cfg)
+			}
 		})
+	}
+}
+
+// TestManager_ConfiguredRequiresAuthKey: Configured() stays the strict
+// auth-key contract — an edge URL with no auth key is NOT Configured() (the
+// boot probe must not auto-expose on the interactive path). EdgeConfigured()
+// is the looser check the interactive flow uses.
+func TestManager_ConfiguredRequiresAuthKey(t *testing.T) {
+	m := NewManager(Config{EdgeURL: "http://edge.local"})
+	if m.Configured() {
+		t.Error("Configured(): edge URL without an auth key must be false")
+	}
+	if !m.EdgeConfigured() {
+		t.Error("EdgeConfigured(): an edge URL alone should be true")
 	}
 }
 
@@ -496,6 +515,289 @@ func TestState_HasNoSecretShapedField(t *testing.T) {
 	for _, forbidden := range []string{"authkey", "auth_key", "secret", "token", "tskey"} {
 		if strings.Contains(strings.ToLower(js), forbidden) {
 			t.Errorf("State JSON %q contains forbidden token %q", js, forbidden)
+		}
+	}
+}
+
+// ─── Feature A: scoped reverse proxy ─────────────────────────────────────
+
+// TestPathAllowedForApp covers the ScopeApp path filter: the designated app's
+// subtree (with and without the trailing slash) and the minimal platform-API
+// subset are allowed; everything else is denied.
+func TestPathAllowedForApp(t *testing.T) {
+	const prefix = "/apps/acme/notes/"
+	cases := []struct {
+		path string
+		want bool
+	}{
+		// The app's own subtree.
+		{"/apps/acme/notes/", true},
+		{"/apps/acme/notes", true}, // bare prefix — edge issues the redirect
+		{"/apps/acme/notes/index.html", true},
+		{"/apps/acme/notes/api/v1/data", true},
+		// The minimal platform-API subset a deployed app needs.
+		{"/api/v1/apps/notes/data", true},
+		{"/api/v1/browser-logs", true},
+		{"/api/v1/browser-logs/batch", true},
+		// Everything else is denied.
+		{"/", false},
+		{"/auth", false},
+		{"/auth/login", false},
+		{"/api/v1/admin/users", false},
+		{"/apps/acme/other-app/", false},     // a different app
+		{"/apps/other-tenant/notes/", false}, // another tenant's app
+		{"/api/v1/tickets", false},
+	}
+	for _, tc := range cases {
+		if got := pathAllowedForApp(tc.path, prefix); got != tc.want {
+			t.Errorf("pathAllowedForApp(%q): got %v want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+// TestNewScopedEdgeProxy_PlatformScopeForwardsEverything: ScopePlatform yields
+// the plain edge proxy — no path filtering, the historical behaviour.
+func TestNewScopedEdgeProxy_PlatformScopeForwardsEverything(t *testing.T) {
+	var seen []string
+	edge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.URL.Path)
+		_, _ = io.WriteString(w, "edge-ok")
+	}))
+	defer edge.Close()
+
+	h, err := newScopedEdgeProxy(Config{EdgeURL: edge.URL, ExposureScope: ScopePlatform})
+	if err != nil {
+		t.Fatalf("newScopedEdgeProxy: %v", err)
+	}
+	for _, p := range []string{"/", "/auth/login", "/api/v1/admin/users"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("platform scope %s: got %d want 200", p, rec.Code)
+		}
+	}
+	if len(seen) != 3 {
+		t.Errorf("platform scope should forward every path, edge saw %v", seen)
+	}
+}
+
+// TestNewScopedEdgeProxy_AppScopeFiltersPaths: ScopeApp forwards ONLY the
+// designated app subtree + platform-API subset; everything else is 404 at the
+// connector and the edge never sees it.
+func TestNewScopedEdgeProxy_AppScopeFiltersPaths(t *testing.T) {
+	var seen []string
+	edge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.URL.Path)
+		_, _ = io.WriteString(w, "edge-ok")
+	}))
+	defer edge.Close()
+
+	h, err := newScopedEdgeProxy(Config{
+		EdgeURL:       edge.URL,
+		ExposureScope: ScopeApp,
+		AppPathPrefix: "/apps/acme/notes/",
+	})
+	if err != nil {
+		t.Fatalf("newScopedEdgeProxy: %v", err)
+	}
+
+	// In-scope paths reach the edge.
+	for _, p := range []string{"/apps/acme/notes/", "/apps/acme/notes/x.js", "/api/v1/apps/notes/data", "/api/v1/browser-logs"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("in-scope %s: got %d want 200 (body=%q)", p, rec.Code, rec.Body.String())
+		}
+	}
+	// Out-of-scope paths are 404'd AT THE CONNECTOR.
+	for _, p := range []string{"/", "/auth/login", "/api/v1/admin/users", "/apps/other/app/"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("out-of-scope %s: got %d want 404", p, rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), "not_in_app_scope") {
+			t.Errorf("out-of-scope %s: body should be E_NOT_IN_APP_SCOPE, got %q", p, rec.Body.String())
+		}
+	}
+	// The edge must NEVER have seen an out-of-scope path.
+	for _, p := range seen {
+		if !pathAllowedForApp(p, "/apps/acme/notes/") {
+			t.Errorf("SCOPE LEAK: edge saw out-of-scope path %q", p)
+		}
+	}
+}
+
+// TestNewScopedEdgeProxy_AppScopeWithoutPrefixIsRejected: ScopeApp with no app
+// designated must FAIL rather than silently fall through to whole-platform.
+func TestNewScopedEdgeProxy_AppScopeWithoutPrefixIsRejected(t *testing.T) {
+	for _, prefix := range []string{"", "/"} {
+		_, err := newScopedEdgeProxy(Config{
+			EdgeURL:       "http://edge.local",
+			ExposureScope: ScopeApp,
+			AppPathPrefix: prefix,
+		})
+		if err == nil {
+			t.Errorf("newScopedEdgeProxy(app scope, prefix=%q): expected an error", prefix)
+		}
+	}
+}
+
+// TestManager_EnableScopedRecordsScope: a Manager enabled with ScopeApp
+// reports the scope + app path in its Status snapshot.
+func TestManager_EnableScopedRecordsScope(t *testing.T) {
+	edge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer edge.Close()
+
+	fake := &fakeFunneler{publicURL: "https://x.ts.net", tailnet: "x.ts.net"}
+	m := NewManager(Config{
+		AuthKey:       "k",
+		EdgeURL:       edge.URL,
+		ExposureScope: ScopeApp,
+		AppPathPrefix: "/apps/acme/notes/",
+	}).WithFunneler(func() Funneler { return fake })
+
+	if err := m.Enable(context.Background()); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	defer m.Disable(context.Background())
+
+	st := m.Status()
+	if st.ExposureScope != ScopeApp {
+		t.Errorf("Status scope: got %q want app", st.ExposureScope)
+	}
+	if st.AppPathPrefix != "/apps/acme/notes/" {
+		t.Errorf("Status app path: got %q", st.AppPathPrefix)
+	}
+}
+
+// TestManager_EnableAppScopeNoPrefixFails: enabling with ScopeApp and no app
+// designated fails — the misconfiguration must not expose the whole platform.
+func TestManager_EnableAppScopeNoPrefixFails(t *testing.T) {
+	fake := &fakeFunneler{publicURL: "https://x.ts.net", tailnet: "x.ts.net"}
+	m := NewManager(Config{AuthKey: "k", EdgeURL: "http://edge.local", ExposureScope: ScopeApp}).
+		WithFunneler(func() Funneler { return fake })
+	if err := m.Enable(context.Background()); err == nil {
+		t.Error("Enable with app scope and no prefix: expected an error")
+	}
+	if st := m.Status(); st.Running || st.Enabled {
+		t.Errorf("after a failed scoped Enable: want fully down, got %+v", st)
+	}
+}
+
+// ─── Feature C: interactive auth ─────────────────────────────────────────
+
+// fakeAuthFunneler is a fake that implements both Funneler and
+// InteractiveAuthenticator for testing the interactive-auth path.
+type fakeAuthFunneler struct {
+	fakeFunneler
+	mu            sync.Mutex
+	beganAuth     bool
+	authURL       string
+	authenticated bool
+}
+
+func (f *fakeAuthFunneler) BeginAuth(_ context.Context, _ Config) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.beganAuth = true
+	f.authURL = "https://login.tailscale.com/a/test-canary"
+	return nil
+}
+
+func (f *fakeAuthFunneler) AuthSnapshot(_ context.Context) AuthState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.authenticated {
+		return AuthState{Authenticated: true, BackendState: "Running"}
+	}
+	return AuthState{InProgress: true, AuthURL: f.authURL, BackendState: "NeedsLogin"}
+}
+
+func (f *fakeAuthFunneler) finishAuth() {
+	f.mu.Lock()
+	f.authenticated = true
+	f.mu.Unlock()
+}
+
+// TestManager_InteractiveAuthFlow: BeginInteractiveAuth surfaces a login URL;
+// AuthSnapshot reports in-progress then authenticated; Enable then promotes
+// the authenticated funneler.
+func TestManager_InteractiveAuthFlow(t *testing.T) {
+	fake := &fakeAuthFunneler{
+		fakeFunneler: fakeFunneler{publicURL: "https://x.ts.net", tailnet: "x.ts.net"},
+	}
+	m := NewManager(Config{EdgeURL: "http://edge.local"}).
+		WithFunneler(func() Funneler { return fake })
+
+	// Begin the interactive login.
+	if err := m.BeginInteractiveAuth(context.Background()); err != nil {
+		t.Fatalf("BeginInteractiveAuth: %v", err)
+	}
+	auth := m.AuthSnapshot(context.Background())
+	if !auth.InProgress || auth.Authenticated {
+		t.Errorf("before browser auth: want in-progress, got %+v", auth)
+	}
+	if auth.AuthURL != "https://login.tailscale.com/a/test-canary" {
+		t.Errorf("auth URL not surfaced, got %q", auth.AuthURL)
+	}
+
+	// Enabling before the user finishes must fail with ErrAuthIncomplete.
+	if err := m.Enable(context.Background()); err != ErrAuthIncomplete {
+		t.Errorf("Enable before auth done: got %v want ErrAuthIncomplete", err)
+	}
+
+	// The user completes the browser authorization.
+	fake.finishAuth()
+	auth = m.AuthSnapshot(context.Background())
+	if auth.InProgress || !auth.Authenticated {
+		t.Errorf("after browser auth: want authenticated, got %+v", auth)
+	}
+
+	// Enable now promotes the authenticated funneler.
+	if err := m.Enable(context.Background()); err != nil {
+		t.Fatalf("Enable after auth done: %v", err)
+	}
+	defer m.Disable(context.Background())
+	if st := m.Status(); !st.Running {
+		t.Errorf("after Enable: want running, got %+v", st)
+	}
+}
+
+// TestManager_BeginInteractiveAuthUnsupported: a Funneler that does not
+// implement InteractiveAuthenticator yields ErrInteractiveAuthUnsupported.
+func TestManager_BeginInteractiveAuthUnsupported(t *testing.T) {
+	m := NewManager(Config{EdgeURL: "http://edge.local"}).
+		WithFunneler(func() Funneler { return &fakeFunneler{} })
+	if err := m.BeginInteractiveAuth(context.Background()); err != ErrInteractiveAuthUnsupported {
+		t.Errorf("BeginInteractiveAuth: got %v want ErrInteractiveAuthUnsupported", err)
+	}
+}
+
+// TestManager_AuthSnapshotNoLoginInProgress: AuthSnapshot with no interactive
+// login active returns a zero AuthState.
+func TestManager_AuthSnapshotNoLoginInProgress(t *testing.T) {
+	m := NewManager(Config{EdgeURL: "http://edge.local"})
+	auth := m.AuthSnapshot(context.Background())
+	if auth.InProgress || auth.Authenticated || auth.AuthURL != "" {
+		t.Errorf("no login in progress: want zero AuthState, got %+v", auth)
+	}
+}
+
+// TestAuthState_NoSecretFields: AuthState carries a login URL but never an
+// auth key — structural guard mirroring TestState_HasNoSecretShapedField.
+func TestAuthState_NoSecretFields(t *testing.T) {
+	s := AuthState{
+		InProgress:   true,
+		AuthURL:      "https://login.tailscale.com/a/x",
+		BackendState: "NeedsLogin",
+	}
+	js := mustJSON(t, s)
+	for _, forbidden := range []string{"authkey", "auth_key", "tskey", "tsAuthKey", "secret"} {
+		if strings.Contains(strings.ToLower(js), strings.ToLower(forbidden)) {
+			t.Errorf("AuthState JSON %q contains forbidden token %q", js, forbidden)
 		}
 	}
 }

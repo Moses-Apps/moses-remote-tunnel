@@ -142,14 +142,25 @@ func main() {
 	//   - the operator opted in via MOSES_TUNNEL_AUTOSTART, OR
 	//   - the persisted runtime config records enabled=true (a human already
 	//     consented from the control panel, so a pod restart should resume).
-	// In both cases the tunnel must also be Configured(). A fresh deploy with
-	// no persisted config and autostart off does NOT expose the platform —
-	// opt-in is preserved.
+	// The tunnel must also have an edge URL AND a way to authenticate the node:
+	// either a pre-set auth key (Configured()) OR a prior interactive login
+	// whose node creds are persisted in the state dir. A fresh deploy with no
+	// persisted config and autostart off does NOT expose the platform — opt-in
+	// is preserved.
 	wantAutoStart := tunnel.AutoStartRequested() || tunnel.PersistedEnableIntent(persistedRC)
-	if wantAutoStart && tunnelManager.Configured() {
+	// The persisted enable intent implies the node was authenticated once and
+	// its creds are on the PVC, so a resume can run even without an auth key —
+	// only the edge URL is required for that path.
+	canAutoStart := tunnelManager.Configured() ||
+		(tunnel.PersistedEnableIntent(persistedRC) && tunnelManager.EdgeConfigured())
+	if wantAutoStart && canAutoStart {
 		go func() {
 			log.Printf("tunnel: auto-start requested (env autostart or persisted enable intent) — bringing the Funnel up")
-			if err := tunnelManager.Enable(context.Background()); err != nil {
+			// A bounded context: a key-less resume against a node that is NOT
+			// actually authenticated would otherwise block on tsnet's Up().
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer cancel()
+			if err := tunnelManager.Enable(ctx); err != nil {
 				log.Printf("tunnel: auto-start failed: %v", err)
 			}
 		}()
@@ -254,15 +265,21 @@ func registerAPIRoutes(mux *http.ServeMux, baseURL string) {
 	mux.HandleFunc("/api/openapi.json", handleOpenAPI)
 
 	// Control endpoints — registered ONCE under MOSES_BASE_PATH.
-	//   GET  /api/v1/status         — secret-free tunnel snapshot.
-	//   GET  /api/v1/tunnel/config  — secret-free runtime-config view.
-	//   POST /api/v1/tunnel/config  — persist runtime config (merge).
-	//   POST /api/v1/tunnel/enable  — start the Funnel + reverse proxy.
-	//   POST /api/v1/tunnel/disable — stop them.
+	//   GET  /api/v1/status            — secret-free tunnel snapshot.
+	//   GET  /api/v1/tunnel/config     — secret-free runtime-config view.
+	//   POST /api/v1/tunnel/config     — persist runtime config (merge).
+	//   POST /api/v1/tunnel/enable     — start the Funnel + reverse proxy.
+	//   POST /api/v1/tunnel/disable    — stop them.
+	//   GET  /api/v1/tunnel/edge-detect — auto-detect the in-cluster edge URL.
+	//   POST /api/v1/tunnel/auth/start  — begin interactive Tailscale login.
+	//   GET  /api/v1/tunnel/auth/status — poll the interactive-login state.
 	mux.HandleFunc(baseURL+"/api/v1/status", handleStatus)
 	mux.HandleFunc(baseURL+"/api/v1/tunnel/config", handleTunnelConfig)
 	mux.HandleFunc(baseURL+"/api/v1/tunnel/enable", handleTunnelEnable)
 	mux.HandleFunc(baseURL+"/api/v1/tunnel/disable", handleTunnelDisable)
+	mux.HandleFunc(baseURL+"/api/v1/tunnel/edge-detect", handleEdgeDetect)
+	mux.HandleFunc(baseURL+"/api/v1/tunnel/auth/start", handleAuthStart)
+	mux.HandleFunc(baseURL+"/api/v1/tunnel/auth/status", handleAuthStatus)
 }
 
 // persistEnableIntent is the Manager's enable-persister hook (see
@@ -493,6 +510,13 @@ func handleTunnelEnable(w http.ResponseWriter, r *http.Request) {
 			writeTunnelError(w, http.StatusServiceUnavailable, err.Error())
 			return
 		}
+		if err == tunnel.ErrAuthIncomplete {
+			// An interactive login is in flight but not finished — 409 so the
+			// panel keeps the "Connect to Tailscale" step pending instead of
+			// showing a hard error.
+			writeTunnelError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeServerError(w, err.Error())
 		return
 	}
@@ -525,9 +549,11 @@ func handleTunnelDisable(w http.ResponseWriter, r *http.Request) {
 // field is a pointer so the merge can tell "field absent" (leave as-is) from
 // "field set" — saving only updates the fields the caller supplied.
 type tunnelConfigRequest struct {
-	TSAuthKey *string `json:"tsAuthKey,omitempty"`
-	EdgeURL   *string `json:"edgeURL,omitempty"`
-	Hostname  *string `json:"hostname,omitempty"`
+	TSAuthKey     *string `json:"tsAuthKey,omitempty"`
+	EdgeURL       *string `json:"edgeURL,omitempty"`
+	Hostname      *string `json:"hostname,omitempty"`
+	ExposureScope *string `json:"exposureScope,omitempty"`
+	AppPathPrefix *string `json:"appPathPrefix,omitempty"`
 }
 
 // runtimeConfigView builds the secret-free runtime-config view from the
@@ -615,9 +641,36 @@ func handleTunnelConfigSave(w http.ResponseWriter, r *http.Request) {
 		v := strings.TrimSpace(*req.Hostname)
 		req.Hostname = &v
 	}
+	// ExposureScope: normalise to a known scope. An unrecognised value is a
+	// 400 rather than a silent coercion — a typo in the scope must not
+	// quietly expose the whole platform.
+	if req.ExposureScope != nil {
+		v := strings.ToLower(strings.TrimSpace(*req.ExposureScope))
+		if v != tunnel.ScopePlatform && v != tunnel.ScopeApp {
+			writeTunnelError(w, http.StatusBadRequest,
+				`exposureScope must be "platform" or "app"`)
+			return
+		}
+		req.ExposureScope = &v
+	}
+	// AppPathPrefix: normalise; an explicit "" clears it. When the resolved
+	// scope is "app" a prefix MUST be present and look like an /apps/ path.
+	if req.AppPathPrefix != nil {
+		v := tunnel.NormalizeAppPathPrefix(*req.AppPathPrefix)
+		req.AppPathPrefix = &v
+	}
 
 	if tunnelManager == nil {
 		writeServerError(w, "tunnel manager not initialised")
+		return
+	}
+
+	// Cross-field validation: the resolved scope (this patch overlaid on the
+	// current effective config) must be enforceable. ScopeApp without a usable
+	// app path prefix is rejected so a save can never leave the connector in a
+	// state where "app" scope silently falls through to whole-platform.
+	if err := validateScopeAfterMerge(req); err != "" {
+		writeTunnelError(w, http.StatusBadRequest, err)
 		return
 	}
 
@@ -625,9 +678,11 @@ func handleTunnelConfigSave(w http.ResponseWriter, r *http.Request) {
 	// layer's — the file lives inside it.
 	stateDir := tunnel.EnvConfig().StateDir
 	patch := tunnel.RuntimeConfig{
-		TSAuthKey: req.TSAuthKey,
-		EdgeURL:   req.EdgeURL,
-		Hostname:  req.Hostname,
+		TSAuthKey:     req.TSAuthKey,
+		EdgeURL:       req.EdgeURL,
+		Hostname:      req.Hostname,
+		ExposureScope: req.ExposureScope,
+		AppPathPrefix: req.AppPathPrefix,
 	}
 	merged, err := tunnel.SaveRuntimeConfig(stateDir, patch)
 	if err != nil {
@@ -646,6 +701,50 @@ func handleTunnelConfigSave(w http.ResponseWriter, r *http.Request) {
 	writeConfigResult(w, http.StatusOK)
 }
 
+// validateScopeAfterMerge checks the scope/app-path pair the save would
+// produce. It overlays the request's scope+prefix onto the connector's
+// current effective config and rejects the combination if the resolved scope
+// is "app" without a usable app path prefix — a misconfigured "app" scope must
+// never fall through to exposing the whole platform. Returns "" when OK, or a
+// human-readable 400 message.
+func validateScopeAfterMerge(req tunnelConfigRequest) string {
+	// Resolve the scope this save would yield: the request value if present,
+	// else the connector's current effective scope.
+	cur := tunnel.BuildRuntimeConfigView(currentEffectiveConfig())
+	scope := cur.ExposureScope
+	if req.ExposureScope != nil {
+		scope = tunnel.NormalizeScope(*req.ExposureScope)
+	}
+	if scope != tunnel.ScopeApp {
+		return ""
+	}
+	// Resolve the app path prefix the save would yield.
+	prefix := cur.AppPathPrefix
+	if req.AppPathPrefix != nil {
+		prefix = *req.AppPathPrefix // already normalised by the caller
+	}
+	if prefix == "" || prefix == "/" {
+		return `exposureScope is "app" but no app path prefix is set — set appPathPrefix to the app's /apps/<tenant>/<slug>/ path`
+	}
+	if !strings.HasPrefix(prefix, "/apps/") {
+		return `appPathPrefix must be an app path of the form /apps/<tenant>/<slug>/`
+	}
+	return ""
+}
+
+// currentEffectiveConfig returns the connector's current effective Config,
+// tolerating a nil manager (only reachable in a unit test).
+func currentEffectiveConfig() tunnel.Config {
+	if tunnelManager == nil {
+		cfg, _, err := tunnel.ResolveConfig()
+		if err != nil {
+			return tunnel.EnvConfig()
+		}
+		return cfg
+	}
+	return tunnelManager.EffectiveConfig()
+}
+
 // writeConfigResult writes the secret-free runtime-config view as JSON.
 func writeConfigResult(w http.ResponseWriter, code int) {
 	w.Header().Set("Content-Type", "application/json")
@@ -654,6 +753,108 @@ func writeConfigResult(w http.ResponseWriter, code int) {
 		"config": runtimeConfigView(),
 		"tunnel": tunnelSnapshot(),
 	})
+}
+
+// handleEdgeDetect answers GET /api/v1/tunnel/edge-detect. It auto-detects the
+// in-cluster Moses edge URL so the guided config UX does not have to ask the
+// user for it. Resolution order:
+//  1. a platform-injected MOSES_EDGE_URL env value (deploy-time wiring) wins;
+//  2. otherwise probe the well-known gateway / ingress service DNS names.
+//
+// The response is { detected: bool, source: "env"|"probe"|"", edgeURL, label }.
+// When detected is false the panel falls back to the Advanced manual field.
+func handleEdgeDetect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w)
+		return
+	}
+	if enforceTenantMatch(w, r) {
+		return
+	}
+	if v, ok := tunnel.EnvEdgeURLConfigured(); ok {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"detected": true,
+			"source":   "env",
+			"edgeURL":  v,
+			"label":    "Platform-injected (MOSES_EDGE_URL)",
+		})
+		return
+	}
+	cand, ok := tunnel.DetectEdgeURL(r.Context())
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"detected": false,
+			"source":   "",
+			"edgeURL":  "",
+			"label":    "",
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"detected": true,
+		"source":   "probe",
+		"edgeURL":  cand.URL,
+		"label":    cand.Label,
+	})
+}
+
+// handleAuthStart answers POST /api/v1/tunnel/auth/start. It begins Tailscale's
+// INTERACTIVE login: the connector starts a tsnet node with no pre-set auth
+// key, and the user opens the returned login URL once to authorize the node in
+// their Tailscale account. Mutating → tenant-checked.
+func handleAuthStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w)
+		return
+	}
+	if enforceTenantMatch(w, r) {
+		return
+	}
+	if tunnelManager == nil {
+		writeServerError(w, "tunnel manager not initialised")
+		return
+	}
+	if err := tunnelManager.BeginInteractiveAuth(r.Context()); err != nil {
+		// The error never carries a secret (no auth key is used on this path).
+		log.Printf("tunnel: interactive auth start failed: %v", err)
+		if err == tunnel.ErrInteractiveAuthUnsupported {
+			writeTunnelError(w, http.StatusNotImplemented, err.Error())
+			return
+		}
+		writeServerError(w, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"auth": tunnelManager.AuthSnapshot(r.Context()),
+	})
+}
+
+// handleAuthStatus answers GET /api/v1/tunnel/auth/status. It reports the
+// in-progress interactive-login state — the login URL and whether the node is
+// authenticated yet — so the panel can poll until the user finishes the
+// browser authorization. The login URL is NOT a secret.
+func handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w)
+		return
+	}
+	if enforceTenantMatch(w, r) {
+		return
+	}
+	var auth tunnel.AuthState
+	if tunnelManager != nil {
+		auth = tunnelManager.AuthSnapshot(r.Context())
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"auth": auth,
+	})
+}
+
+// writeJSON is a tiny shared JSON-response helper.
+func writeJSON(w http.ResponseWriter, code int, body interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(body)
 }
 
 func writeMethodNotAllowed(w http.ResponseWriter) {

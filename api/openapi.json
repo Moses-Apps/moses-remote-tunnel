@@ -170,11 +170,144 @@
         }
       }
     },
+    "/api/v1/tunnel/edge-detect": {
+      "get": {
+        "operationId": "detectEdge",
+        "summary": "Auto-detect the in-cluster Moses edge URL",
+        "description": "Resolves the in-cluster Moses edge URL so the guided config UX does not have to ask the user for it. A platform-injected MOSES_EDGE_URL env value wins; otherwise the connector probes well-known gateway / ingress service DNS names. When nothing is detected the panel falls back to the Advanced manual edge-URL field.",
+        "responses": {
+          "200": {
+            "description": "Edge detection result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "detected": { "type": "boolean", "description": "Whether an edge URL was resolved." },
+                    "source": { "type": "string", "description": "How it was resolved: \"env\", \"probe\", or empty when undetected." },
+                    "edgeURL": { "type": "string", "description": "The detected absolute edge URL (empty when undetected)." },
+                    "label": { "type": "string", "description": "Human-readable label for the detected edge." }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Tenant mismatch",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tunnel/auth/start": {
+      "post": {
+        "operationId": "startTunnelAuth",
+        "summary": "Begin interactive Tailscale login",
+        "description": "Starts Tailscale's INTERACTIVE login: the connector brings up a tsnet node with no pre-set auth key and the response carries a login URL (https://login.tailscale.com/...). The user opens that URL once to authorize the node in their Tailscale account — no auth key to generate or paste. tsnet persists the node creds on the connector's volume, so the authorization survives pod restarts. Poll GET /api/v1/tunnel/auth/status until the node is authenticated, then enable the tunnel.",
+        "responses": {
+          "200": {
+            "description": "Interactive login started; returns the auth state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "auth": { "$ref": "#/components/schemas/AuthState" }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Tenant mismatch",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": {
+            "description": "Interactive login could not be started",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "501": {
+            "description": "Interactive auth is not supported by this connector build",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tunnel/auth/status": {
+      "get": {
+        "operationId": "getTunnelAuthStatus",
+        "summary": "Poll the interactive-login state",
+        "description": "Reports the in-progress interactive Tailscale login: the login URL and whether the user has finished authorizing the node yet. The login URL is NOT a secret. Returns a zero auth state when no interactive login is active.",
+        "responses": {
+          "200": {
+            "description": "Interactive-login state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "auth": { "$ref": "#/components/schemas/AuthState" }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Tenant mismatch",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tunnel/enable": {
       "post": {
         "operationId": "enableTunnel",
         "summary": "Enable the public tunnel",
-        "description": "Starts the Tailscale Funnel listener and the reverse proxy to the in-cluster Moses edge. Idempotent. WARNING: enabling the tunnel exposes the ENTIRE Moses platform to the public internet.",
+        "description": "Starts the Tailscale Funnel listener and the reverse proxy to the in-cluster Moses edge. Idempotent. The exposure scope is governed by the runtime config: with exposureScope \"platform\" (default) the ENTIRE Moses platform is exposed; with \"app\" only the one designated deployed app (plus the minimal platform-API subset it needs) is reachable.",
         "responses": {
           "200": {
             "description": "Tunnel enabled (or already running)",
@@ -288,6 +421,37 @@
           "tailnet": {
             "type": "string",
             "description": "Tailnet name the connector joined."
+          },
+          "exposureScope": {
+            "type": "string",
+            "enum": ["platform", "app"],
+            "description": "Exposure scope the running tunnel was started with."
+          },
+          "appPathPrefix": {
+            "type": "string",
+            "description": "The /apps/<tenant>/<slug>/ subtree the running tunnel forwards when exposureScope is \"app\"."
+          }
+        }
+      },
+      "AuthState": {
+        "type": "object",
+        "description": "Secret-free snapshot of an in-progress interactive Tailscale login. Carries the login URL (NOT a secret — a one-time account-scoped link) but never the auth key.",
+        "properties": {
+          "inProgress": {
+            "type": "boolean",
+            "description": "Whether an interactive login has been started and the node is not yet authenticated."
+          },
+          "authURL": {
+            "type": "string",
+            "description": "The https://login.tailscale.com/... URL the user opens to authorize the node. Empty until tsnet has produced one."
+          },
+          "backendState": {
+            "type": "string",
+            "description": "tsnet ipn backend state (NeedsLogin, Starting, Running, ...)."
+          },
+          "authenticated": {
+            "type": "boolean",
+            "description": "Whether the node has completed login — the user has finished the browser authorization."
           }
         }
       },
@@ -310,6 +474,15 @@
           "hostname": {
             "type": "string",
             "description": "The resolved desired tailnet node hostname (optional; may be empty)."
+          },
+          "exposureScope": {
+            "type": "string",
+            "enum": ["platform", "app"],
+            "description": "Resolved exposure scope: \"platform\" forwards the whole platform, \"app\" forwards only one designated deployed app."
+          },
+          "appPathPrefix": {
+            "type": "string",
+            "description": "Resolved /apps/<tenant>/<slug>/ prefix of the app to expose under \"app\" scope (empty for \"platform\" scope)."
           }
         }
       },
@@ -328,6 +501,15 @@
           "hostname": {
             "type": "string",
             "description": "Optional desired tailnet node hostname. An explicit empty string lets tsnet pick."
+          },
+          "exposureScope": {
+            "type": "string",
+            "enum": ["platform", "app"],
+            "description": "Exposure scope: \"platform\" (default) forwards the whole platform; \"app\" forwards only the one app designated by appPathPrefix. An unrecognised value is rejected with 400."
+          },
+          "appPathPrefix": {
+            "type": "string",
+            "description": "The /apps/<tenant>/<slug>/ path of the app to expose under \"app\" scope. Required (and must be an /apps/ path) when exposureScope is \"app\"."
           }
         }
       },

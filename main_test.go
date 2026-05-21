@@ -147,7 +147,12 @@ func TestOpenAPISpec_DeclaresControlEndpoints(t *testing.T) {
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		t.Fatalf("parse OpenAPI spec: %v", err)
 	}
-	for _, want := range []string{"/health", "/api/v1/status", "/api/v1/tunnel/config", "/api/v1/tunnel/enable", "/api/v1/tunnel/disable"} {
+	for _, want := range []string{
+		"/health", "/api/v1/status", "/api/v1/tunnel/config",
+		"/api/v1/tunnel/enable", "/api/v1/tunnel/disable",
+		"/api/v1/tunnel/edge-detect", "/api/v1/tunnel/auth/start",
+		"/api/v1/tunnel/auth/status",
+	} {
 		if _, ok := spec.Paths[want]; !ok {
 			t.Errorf("OpenAPI spec missing path %q", want)
 		}
@@ -734,6 +739,259 @@ func TestRoutes_TunnelConfigUnderBasePath(t *testing.T) {
 	mux.ServeHTTP(rec, req)
 	if rec.Code == http.StatusNotFound {
 		t.Errorf("GET /apps/t/x/api/v1/tunnel/config: route not registered (404)")
+	}
+}
+
+// ─── Feature A: exposure-scope config ────────────────────────────────────
+
+// TestTunnelConfig_PostScopeAndAppPath: a POST that sets exposureScope=app +
+// a valid appPathPrefix persists and is reflected in the secret-free view.
+func TestTunnelConfig_PostScopeAndAppPath(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TS_STATE_DIR", dir)
+	t.Setenv("TS_AUTHKEY", "")
+	t.Setenv("MOSES_EDGE_URL", "")
+	t.Setenv("MOSES_TUNNEL_SCOPE", "")
+	t.Setenv("MOSES_TUNNEL_APP_PATH", "")
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	tunnelManager = tunnel.NewManager(tunnel.Config{StateDir: dir})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	body := `{"exposureScope":"app","appPathPrefix":"/apps/acme/notes"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/config", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	handleTunnelConfig(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST scope config: expected 200, got %d body=%q", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Config tunnel.RuntimeConfigView `json:"config"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("parse config response: %v", err)
+	}
+	if resp.Config.ExposureScope != tunnel.ScopeApp {
+		t.Errorf("scope: got %q want app", resp.Config.ExposureScope)
+	}
+	if resp.Config.AppPathPrefix != "/apps/acme/notes/" {
+		t.Errorf("app path: got %q want /apps/acme/notes/", resp.Config.AppPathPrefix)
+	}
+}
+
+// TestTunnelConfig_PostRejectsBadScope: an unrecognised exposureScope is a 400
+// — a typo must not silently coerce to whole-platform exposure.
+func TestTunnelConfig_PostRejectsBadScope(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TS_STATE_DIR", dir)
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	tunnelManager = tunnel.NewManager(tunnel.Config{StateDir: dir})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/config",
+		strings.NewReader(`{"exposureScope":"everything"}`))
+	rec := httptest.NewRecorder()
+	handleTunnelConfig(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad scope: expected 400, got %d body=%q", rec.Code, rec.Body.String())
+	}
+}
+
+// TestTunnelConfig_PostRejectsAppScopeWithoutPrefix: exposureScope=app with no
+// appPathPrefix is a 400 — "app" scope must never fall through to whole-platform.
+func TestTunnelConfig_PostRejectsAppScopeWithoutPrefix(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TS_STATE_DIR", dir)
+	t.Setenv("MOSES_TUNNEL_SCOPE", "")
+	t.Setenv("MOSES_TUNNEL_APP_PATH", "")
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	tunnelManager = tunnel.NewManager(tunnel.Config{StateDir: dir})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/config",
+		strings.NewReader(`{"exposureScope":"app"}`))
+	rec := httptest.NewRecorder()
+	handleTunnelConfig(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("app scope without prefix: expected 400, got %d body=%q", rec.Code, rec.Body.String())
+	}
+	// Nothing must have been persisted.
+	if _, err := os.Stat(filepath.Join(dir, "runtime-config.json")); !os.IsNotExist(err) {
+		t.Errorf("a rejected POST must not persist a config file (stat err=%v)", err)
+	}
+}
+
+// TestTunnelConfig_PostRejectsNonAppsPathPrefix: an appPathPrefix that is not
+// an /apps/ path is rejected when scope=app.
+func TestTunnelConfig_PostRejectsNonAppsPathPrefix(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TS_STATE_DIR", dir)
+	t.Setenv("MOSES_TUNNEL_SCOPE", "")
+	t.Setenv("MOSES_TUNNEL_APP_PATH", "")
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	tunnelManager = tunnel.NewManager(tunnel.Config{StateDir: dir})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/config",
+		strings.NewReader(`{"exposureScope":"app","appPathPrefix":"/admin/foo"}`))
+	rec := httptest.NewRecorder()
+	handleTunnelConfig(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("non-/apps prefix: expected 400, got %d body=%q", rec.Code, rec.Body.String())
+	}
+}
+
+// TestTunnelConfig_GetCarriesScopeView: GET reports the default platform scope.
+func TestTunnelConfig_GetCarriesScopeView(t *testing.T) {
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	t.Setenv("MOSES_TUNNEL_SCOPE", "")
+	tunnelManager = tunnel.NewManager(tunnel.Config{
+		AuthKey: "k", EdgeURL: "http://edge.local", ExposureScope: tunnel.ScopePlatform,
+	})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/tunnel/config", nil)
+	rec := httptest.NewRecorder()
+	handleTunnelConfig(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET config: expected 200, got %d", rec.Code)
+	}
+	var resp struct {
+		Config tunnel.RuntimeConfigView `json:"config"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("parse GET config: %v", err)
+	}
+	if resp.Config.ExposureScope != tunnel.ScopePlatform {
+		t.Errorf("GET config scope: got %q want platform", resp.Config.ExposureScope)
+	}
+}
+
+// ─── Feature C: edge auto-detect + interactive auth endpoints ─────────────
+
+// TestEdgeDetect_PrefersEnv: when MOSES_EDGE_URL is injected the edge-detect
+// endpoint returns it with source "env" and runs no network probe.
+func TestEdgeDetect_PrefersEnv(t *testing.T) {
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	t.Setenv("MOSES_EDGE_URL", "http://moses-gateway.moses.svc.cluster.local")
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/tunnel/edge-detect", nil)
+	rec := httptest.NewRecorder()
+	handleEdgeDetect(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("edge-detect: expected 200, got %d", rec.Code)
+	}
+	var resp struct {
+		Detected bool   `json:"detected"`
+		Source   string `json:"source"`
+		EdgeURL  string `json:"edgeURL"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("parse edge-detect: %v", err)
+	}
+	if !resp.Detected || resp.Source != "env" {
+		t.Errorf("edge-detect with env set: got %+v want detected/env", resp)
+	}
+	if resp.EdgeURL != "http://moses-gateway.moses.svc.cluster.local" {
+		t.Errorf("edge-detect edgeURL: got %q", resp.EdgeURL)
+	}
+}
+
+// TestEdgeDetect_RejectsPOST: edge-detect is GET-only.
+func TestEdgeDetect_RejectsPOST(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/edge-detect", nil)
+	rec := httptest.NewRecorder()
+	handleEdgeDetect(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("POST edge-detect: expected 405, got %d", rec.Code)
+	}
+}
+
+// TestAuthStatus_NoLoginInProgress: GET /auth/status with no interactive
+// login active returns a zero auth state.
+func TestAuthStatus_NoLoginInProgress(t *testing.T) {
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	tunnelManager = tunnel.NewManager(tunnel.Config{EdgeURL: "http://edge.local"})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/tunnel/auth/status", nil)
+	rec := httptest.NewRecorder()
+	handleAuthStatus(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("auth/status: expected 200, got %d", rec.Code)
+	}
+	var resp struct {
+		Auth tunnel.AuthState `json:"auth"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("parse auth/status: %v", err)
+	}
+	if resp.Auth.InProgress || resp.Auth.Authenticated {
+		t.Errorf("no login in progress: want zero AuthState, got %+v", resp.Auth)
+	}
+}
+
+// TestAuthStatus_RejectsPOST: auth/status is GET-only.
+func TestAuthStatus_RejectsPOST(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/auth/status", nil)
+	rec := httptest.NewRecorder()
+	handleAuthStatus(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("POST auth/status: expected 405, got %d", rec.Code)
+	}
+}
+
+// TestAuthStart_RejectsGET: auth/start is POST-only.
+func TestAuthStart_RejectsGET(t *testing.T) {
+	tunnelManager = tunnel.NewManager(tunnel.Config{EdgeURL: "http://edge.local"})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/tunnel/auth/start", nil)
+	rec := httptest.NewRecorder()
+	handleAuthStart(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("GET auth/start: expected 405, got %d", rec.Code)
+	}
+}
+
+// TestAuthStart_TenantMismatch403: auth/start honours the tenant cross-check.
+func TestAuthStart_TenantMismatch403(t *testing.T) {
+	t.Setenv("MOSES_TENANT_ID", "self-tenant")
+	t.Setenv("MOSES_DEPLOYED", "")
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "true")
+	tunnelManager = tunnel.NewManager(tunnel.Config{EdgeURL: "http://edge.local"})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/auth/start", nil)
+	req.Header.Set("X-Moses-Tenant-ID", "different-tenant")
+	rec := httptest.NewRecorder()
+	handleAuthStart(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("auth/start tenant mismatch: expected 403, got %d", rec.Code)
+	}
+}
+
+// TestRoutes_NewEndpointsUnderBasePath: the edge-detect + auth endpoints mount
+// under MOSES_BASE_PATH alongside the existing control endpoints.
+func TestRoutes_NewEndpointsUnderBasePath(t *testing.T) {
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	tunnelManager = tunnel.NewManager(tunnel.Config{EdgeURL: "http://edge.local"})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	mux := http.NewServeMux()
+	registerAPIRoutes(mux, "/apps/t/x")
+	for _, tc := range []struct {
+		method, path string
+	}{
+		{http.MethodGet, "/apps/t/x/api/v1/tunnel/edge-detect"},
+		{http.MethodGet, "/apps/t/x/api/v1/tunnel/auth/status"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code == http.StatusNotFound {
+			t.Errorf("%s %s: route not registered (404)", tc.method, tc.path)
+		}
 	}
 }
 

@@ -48,9 +48,26 @@ tailscale:
 # edge — the in-cluster Moses edge the inbound tunnel traffic is proxied to.
 # This MUST be the Gateway / ingress-controller Service URL (the one that
 # owns the /apps route), NOT moses-frontend.
+#
+# Leave url empty to let the connector AUTO-DETECT it at runtime: the control
+# panel probes the well-known in-cluster gateway / ingress service DNS names
+# (the guided config UX surfaces the result, with a manual override).
 edge:
-  # url — absolute URL of the Moses edge service.
+  # url — absolute URL of the Moses edge service. Empty => runtime auto-detect.
   url: ""
+
+# exposure — how much of the Moses platform the tunnel makes public.
+#   scope: "platform" (default) forwards ALL inbound tunnel traffic to the edge
+#          — the whole platform is reachable behind the Moses login.
+#   scope: "app" forwards ONLY one designated deployed app's /apps/<tenant>/
+#          <slug>/ subtree (plus the minimal platform-API subset a deployed app
+#          needs); every other path is 404'd at the connector.
+# Both are also fully (re)configurable at runtime from the control panel — these
+# values are only the deploy-time default layer.
+exposure:
+  scope: "platform"
+  # appPath — the /apps/<tenant>/<slug>/ prefix to expose when scope is "app".
+  appPath: ""
 
 # CHAT-t5d1u.6 — RollingUpdate note:
 # The connector keeps tunnel state in-memory and the tsnet node identity on

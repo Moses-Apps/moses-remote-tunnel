@@ -21,11 +21,14 @@
 package tunnel
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Environment variable names consumed by the connector. Kept as constants so
@@ -39,7 +42,59 @@ const (
 	// pod restarts without a database: when truthy AND the tunnel is
 	// configured, the connector auto-starts the Funnel on boot.
 	EnvAutoEnable = "MOSES_TUNNEL_AUTOSTART"
+	// EnvScope is the deploy-time default exposure scope ("platform" or
+	// "app"). Empty / unrecognised falls back to ScopePlatform.
+	EnvScope = "MOSES_TUNNEL_SCOPE"
+	// EnvAppPath is the deploy-time default app path prefix for "app" scope,
+	// e.g. /apps/<tenant>/<slug>/.
+	EnvAppPath = "MOSES_TUNNEL_APP_PATH"
 )
+
+// Exposure scopes. ScopePlatform forwards ALL inbound Funnel traffic to the
+// edge (the historical behaviour — the whole platform is reachable).
+// ScopeApp forwards ONLY one designated deployed app's /apps/<tenant>/<slug>/
+// path subtree plus the minimal platform-API subset a deployed app needs.
+const (
+	ScopePlatform = "platform"
+	ScopeApp      = "app"
+)
+
+// NormalizeScope coerces an arbitrary string to a known exposure scope. An
+// empty or unrecognised value defaults to ScopePlatform — the safe historical
+// behaviour where the connector simply forwards everything.
+func NormalizeScope(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case ScopeApp:
+		return ScopeApp
+	default:
+		return ScopePlatform
+	}
+}
+
+// NormalizeAppPathPrefix canonicalises an app path prefix to the form the
+// scoped reverse proxy matches against: a single leading slash and exactly
+// one trailing slash, e.g. "/apps/acme/notes/". An empty input returns "".
+// It is pure — no I/O — so it is trivially testable.
+func NormalizeAppPathPrefix(p string) string {
+	v := strings.TrimSpace(p)
+	if v == "" {
+		return ""
+	}
+	// Drop an accidental absolute URL prefix — the user may paste the whole
+	// public URL; we only want the path.
+	if i := strings.Index(v, "://"); i >= 0 {
+		if slash := strings.IndexByte(v[i+3:], '/'); slash >= 0 {
+			v = v[i+3+slash:]
+		} else {
+			v = "/"
+		}
+	}
+	v = "/" + strings.Trim(v, "/")
+	if v != "/" {
+		v += "/"
+	}
+	return v
+}
 
 // runtimeConfigFile is the basename of the persisted runtime-config JSON file
 // inside the tsnet state directory. That directory is a PVC-backed volume (the
@@ -70,6 +125,12 @@ type RuntimeConfig struct {
 	// Enabled records the last user on/off intent so a pod restart can
 	// resume the tunnel a human already consented to.
 	Enabled *bool `json:"enabled,omitempty"`
+	// ExposureScope selects how much of the platform the tunnel exposes:
+	// "platform" (default — the whole platform) or "app" (one deployed app).
+	ExposureScope *string `json:"exposureScope,omitempty"`
+	// AppPathPrefix is the /apps/<tenant>/<slug>/ prefix of the single app
+	// to expose when ExposureScope is "app". Ignored for "platform" scope.
+	AppPathPrefix *string `json:"appPathPrefix,omitempty"`
 }
 
 // RuntimeConfigView is the secret-free projection of the persisted runtime
@@ -87,6 +148,11 @@ type RuntimeConfigView struct {
 	EdgeURL string `json:"edgeURL"`
 	// Hostname is the resolved desired hostname (may be empty).
 	Hostname string `json:"hostname"`
+	// ExposureScope is the resolved exposure scope ("platform" or "app").
+	ExposureScope string `json:"exposureScope"`
+	// AppPathPrefix is the resolved app path prefix (only meaningful for
+	// "app" scope; empty otherwise).
+	AppPathPrefix string `json:"appPathPrefix"`
 }
 
 // runtimeConfigPath returns the absolute path of the persisted runtime-config
@@ -183,6 +249,12 @@ func mergeRuntimeConfig(base, patch RuntimeConfig) RuntimeConfig {
 	if patch.Enabled != nil {
 		merged.Enabled = patch.Enabled
 	}
+	if patch.ExposureScope != nil {
+		merged.ExposureScope = patch.ExposureScope
+	}
+	if patch.AppPathPrefix != nil {
+		merged.AppPathPrefix = patch.AppPathPrefix
+	}
 	return merged
 }
 
@@ -195,10 +267,12 @@ func EnvConfig() Config {
 		stateDir = DefaultStateDir
 	}
 	return Config{
-		AuthKey:  strings.TrimSpace(os.Getenv(EnvAuthKey)),
-		StateDir: stateDir,
-		Hostname: strings.TrimSpace(os.Getenv(EnvHostname)),
-		EdgeURL:  strings.TrimSpace(os.Getenv(EnvEdgeURL)),
+		AuthKey:       strings.TrimSpace(os.Getenv(EnvAuthKey)),
+		StateDir:      stateDir,
+		Hostname:      strings.TrimSpace(os.Getenv(EnvHostname)),
+		EdgeURL:       strings.TrimSpace(os.Getenv(EnvEdgeURL)),
+		ExposureScope: NormalizeScope(os.Getenv(EnvScope)),
+		AppPathPrefix: NormalizeAppPathPrefix(os.Getenv(EnvAppPath)),
 	}
 }
 
@@ -231,6 +305,21 @@ func ApplyRuntimeConfig(env Config, rc RuntimeConfig) Config {
 		// legitimate "let tsnet pick" and is allowed to clear the env value.
 		out.Hostname = strings.TrimSpace(*rc.Hostname)
 	}
+	if rc.ExposureScope != nil {
+		// NormalizeScope coerces any value (including "") to a known scope,
+		// so the file layer always yields a valid scope.
+		out.ExposureScope = NormalizeScope(*rc.ExposureScope)
+	}
+	if rc.AppPathPrefix != nil {
+		// The app path prefix is optional and MAY be cleared — an explicit
+		// empty string in the file is honoured.
+		out.AppPathPrefix = NormalizeAppPathPrefix(*rc.AppPathPrefix)
+	}
+	// Defence in depth: an env layer that never set a scope still resolves
+	// to a valid one.
+	if out.ExposureScope == "" {
+		out.ExposureScope = ScopePlatform
+	}
 	return out
 }
 
@@ -256,6 +345,8 @@ func BuildRuntimeConfigView(effective Config) RuntimeConfigView {
 		EdgeURLConfigured: strings.TrimSpace(effective.EdgeURL) != "",
 		EdgeURL:           strings.TrimSpace(effective.EdgeURL),
 		Hostname:          strings.TrimSpace(effective.Hostname),
+		ExposureScope:     NormalizeScope(effective.ExposureScope),
+		AppPathPrefix:     NormalizeAppPathPrefix(effective.AppPathPrefix),
 	}
 }
 
@@ -279,6 +370,59 @@ func AutoStartRequested() bool {
 // absent/false enabled flag returns false (opt-in preserved).
 func PersistedEnableIntent(rc RuntimeConfig) bool {
 	return rc.Enabled != nil && *rc.Enabled
+}
+
+// EdgeCandidate is one well-known in-cluster Moses edge service the connector
+// probes when auto-detecting MOSES_EDGE_URL. Probed in order; the first that
+// resolves AND accepts a TCP connection wins.
+type EdgeCandidate struct {
+	// Label is a short human-readable name for the control panel.
+	Label string
+	// URL is the absolute edge URL the reverse proxy would target.
+	URL string
+	// host:port actually probed (kept separate so URL can carry a path-free
+	// scheme//host form while the probe targets the right port).
+	host string
+}
+
+// edgeCandidates is the ordered list of well-known in-cluster gateway /
+// ingress service URLs the connector probes. The Moses operator installs an
+// Envoy Gateway; a stock cluster may instead run ingress-nginx. The Moses
+// gateway Service inside the platform namespace is tried first because that is
+// what a Moses install actually fronts the /apps route with.
+var edgeCandidates = []EdgeCandidate{
+	{Label: "Moses gateway (moses namespace)", URL: "http://moses-gateway.moses.svc.cluster.local", host: "moses-gateway.moses.svc.cluster.local:80"},
+	{Label: "Envoy Gateway (envoy-gateway-system)", URL: "http://envoy-gateway.envoy-gateway-system.svc.cluster.local", host: "envoy-gateway.envoy-gateway-system.svc.cluster.local:80"},
+	{Label: "ingress-nginx controller", URL: "http://ingress-nginx-controller.ingress-nginx.svc.cluster.local", host: "ingress-nginx-controller.ingress-nginx.svc.cluster.local:80"},
+}
+
+// DetectEdgeURL probes the well-known in-cluster edge service DNS names and
+// returns the first one that resolves and accepts a TCP connection. It returns
+// ("", false) when none answers — the control panel then falls back to the
+// Advanced manual edge-URL field. A platform-injected MOSES_EDGE_URL env value
+// is always preferred over a probe (see DetectEdge).
+//
+// The probe is best-effort and time-boxed: each candidate gets a short dial
+// timeout so a missing service does not stall the panel.
+func DetectEdgeURL(ctx context.Context) (EdgeCandidate, bool) {
+	for _, c := range edgeCandidates {
+		dialCtx, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
+		conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", c.host)
+		cancel()
+		if err == nil {
+			_ = conn.Close()
+			return c, true
+		}
+	}
+	return EdgeCandidate{}, false
+}
+
+// EnvEdgeURLConfigured reports whether the platform injected a usable
+// MOSES_EDGE_URL at deploy time. When true the panel shows that value as the
+// detected edge without running a network probe.
+func EnvEdgeURLConfigured() (string, bool) {
+	v := strings.TrimSpace(os.Getenv(EnvEdgeURL))
+	return v, v != ""
 }
 
 // buildPublicURL derives the stable https public URL from a node's MagicDNS

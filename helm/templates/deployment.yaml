@@ -109,6 +109,13 @@ spec:
               value: {{ $.Values.edge.url | quote }}
             - name: MOSES_TUNNEL_AUTOSTART
               value: {{ $.Values.tailscale.autoStart | default false | quote }}
+            {{- /* Feature A: deploy-time default exposure scope. Both the
+                   scope and the app path are also (re)configurable at runtime
+                   from the control panel — these are only the fallback layer. */}}
+            - name: MOSES_TUNNEL_SCOPE
+              value: {{ $.Values.exposure.scope | default "platform" | quote }}
+            - name: MOSES_TUNNEL_APP_PATH
+              value: {{ $.Values.exposure.appPath | default "" | quote }}
             {{- end }}
           {{- if eq .name "app" }}
           volumeMounts:
