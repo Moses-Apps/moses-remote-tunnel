@@ -28,13 +28,14 @@ type fakeFunneler struct {
 	startGate    chan struct{}
 	startReached chan struct{}
 
-	mu      sync.Mutex
-	ln      net.Listener
-	closed  bool
-	started bool
+	mu       sync.Mutex
+	ln       net.Listener
+	closed   bool
+	started  bool
+	startCfg Config // the Config the last Start() observed
 }
 
-func (f *fakeFunneler) Start(_ context.Context, _ Config) (string, string, net.Listener, error) {
+func (f *fakeFunneler) Start(_ context.Context, cfg Config) (string, string, net.Listener, error) {
 	if f.startReached != nil {
 		close(f.startReached)
 	}
@@ -51,8 +52,16 @@ func (f *fakeFunneler) Start(_ context.Context, _ Config) (string, string, net.L
 	f.mu.Lock()
 	f.ln = ln
 	f.started = true
+	f.startCfg = cfg
 	f.mu.Unlock()
 	return f.publicURL, f.tailnet, ln, nil
+}
+
+// observedCfg returns the Config the last Start() saw.
+func (f *fakeFunneler) observedCfg() Config {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.startCfg
 }
 
 func (f *fakeFunneler) Close() error {
@@ -798,6 +807,153 @@ func TestAuthState_NoSecretFields(t *testing.T) {
 	for _, forbidden := range []string{"authkey", "auth_key", "tskey", "tsAuthKey", "secret"} {
 		if strings.Contains(strings.ToLower(js), strings.ToLower(forbidden)) {
 			t.Errorf("AuthState JSON %q contains forbidden token %q", js, forbidden)
+		}
+	}
+}
+
+// ─── Access mode: funnel (public) vs tailnet (private) ───────────────────
+
+// TestManager_EnableFunnelModeDefault: a Manager enabled with no access mode
+// set defaults to AccessFunnel and reports it — zero behaviour change.
+func TestManager_EnableFunnelModeDefault(t *testing.T) {
+	fake := &fakeFunneler{publicURL: "https://x.ts.net", tailnet: "x.ts.net"}
+	m := newTestManager(t, "http://edge.local", fake) // Config has no AccessMode
+
+	if err := m.Enable(context.Background()); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	defer m.Disable(context.Background())
+
+	if st := m.Status(); st.AccessMode != AccessFunnel {
+		t.Errorf("default access mode: Status got %q want funnel", st.AccessMode)
+	}
+	if got := fake.observedCfg().AccessMode; NormalizeAccessMode(got) != AccessFunnel {
+		t.Errorf("funneler observed access mode %q, want funnel", got)
+	}
+}
+
+// TestManager_EnableTailnetModeRecordsMode: a Manager enabled with
+// AccessTailnet reports it in Status and passes it to the funneler so the
+// tsnet layer can pick ListenTLS instead of ListenFunnel.
+func TestManager_EnableTailnetModeRecordsMode(t *testing.T) {
+	fake := &fakeFunneler{publicURL: "https://x.ts.net", tailnet: "x.ts.net"}
+	m := NewManager(Config{
+		AuthKey:    "k",
+		EdgeURL:    "http://edge.local",
+		AccessMode: AccessTailnet,
+	}).WithFunneler(func() Funneler { return fake })
+
+	if err := m.Enable(context.Background()); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	defer m.Disable(context.Background())
+
+	if st := m.Status(); st.AccessMode != AccessTailnet {
+		t.Errorf("Status access mode: got %q want tailnet", st.AccessMode)
+	}
+	if got := fake.observedCfg().AccessMode; got != AccessTailnet {
+		t.Errorf("funneler observed access mode %q, want tailnet", got)
+	}
+}
+
+// TestManager_AccessModeClearedOnDisable: Disable clears the running access
+// mode so Status() does not strand a stale value.
+func TestManager_AccessModeClearedOnDisable(t *testing.T) {
+	fake := &fakeFunneler{publicURL: "https://x.ts.net", tailnet: "x.ts.net"}
+	m := NewManager(Config{AuthKey: "k", EdgeURL: "http://edge.local", AccessMode: AccessTailnet}).
+		WithFunneler(func() Funneler { return fake })
+
+	if err := m.Enable(context.Background()); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	if err := m.Disable(context.Background()); err != nil {
+		t.Fatalf("Disable: %v", err)
+	}
+	if st := m.Status(); st.AccessMode != "" {
+		t.Errorf("after Disable: access mode should be cleared, got %q", st.AccessMode)
+	}
+}
+
+// TestManager_AccessModeComposesWithExposureScope: the access mode and the
+// exposure scope are INDEPENDENT axes — tailnet access + app scope must both
+// hold at once, and the scoped reverse proxy must still filter paths.
+func TestManager_AccessModeComposesWithExposureScope(t *testing.T) {
+	var seen []string
+	edge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.URL.Path)
+		_, _ = io.WriteString(w, "edge-ok")
+	}))
+	defer edge.Close()
+
+	fake := &fakeFunneler{publicURL: "https://x.ts.net", tailnet: "x.ts.net"}
+	m := NewManager(Config{
+		AuthKey:       "k",
+		EdgeURL:       edge.URL,
+		AccessMode:    AccessTailnet,
+		ExposureScope: ScopeApp,
+		AppPathPrefix: "/apps/acme/notes/",
+	}).WithFunneler(func() Funneler { return fake })
+
+	if err := m.Enable(context.Background()); err != nil {
+		t.Fatalf("Enable (tailnet + app scope): %v", err)
+	}
+	defer m.Disable(context.Background())
+
+	st := m.Status()
+	if st.AccessMode != AccessTailnet {
+		t.Errorf("access mode: got %q want tailnet", st.AccessMode)
+	}
+	if st.ExposureScope != ScopeApp {
+		t.Errorf("exposure scope: got %q want app", st.ExposureScope)
+	}
+	if st.AppPathPrefix != "/apps/acme/notes/" {
+		t.Errorf("app path prefix: got %q", st.AppPathPrefix)
+	}
+
+	// The scoped reverse proxy must still filter paths in tailnet mode: an
+	// in-scope path reaches the edge, an out-of-scope one is 404'd.
+	addr := waitForAddr(t, fake)
+	cl := &http.Client{Timeout: 5 * time.Second}
+
+	resp, err := cl.Get("http://" + addr + "/apps/acme/notes/index.html")
+	if err != nil {
+		t.Fatalf("in-scope request: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("in-scope path: got %d want 200", resp.StatusCode)
+	}
+
+	resp, err = cl.Get("http://" + addr + "/auth/login")
+	if err != nil {
+		t.Fatalf("out-of-scope request: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("out-of-scope path: got %d want 404", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), "not_in_app_scope") {
+		t.Errorf("out-of-scope body: got %q want E_NOT_IN_APP_SCOPE", string(body))
+	}
+	for _, p := range seen {
+		if !pathAllowedForApp(p, "/apps/acme/notes/") {
+			t.Errorf("SCOPE LEAK in tailnet mode: edge saw out-of-scope path %q", p)
+		}
+	}
+}
+
+// TestState_AccessModeNoSecretShapedField: the access-mode addition must not
+// give State a secret-shaped field.
+func TestState_AccessModeNoSecretShapedField(t *testing.T) {
+	s := State{
+		Enabled: true, Running: true, PublicURL: "https://x.ts.net",
+		Provider: Provider, Tailnet: "x.ts.net", AccessMode: AccessTailnet,
+	}
+	js := mustJSON(t, s)
+	for _, forbidden := range []string{"authkey", "auth_key", "secret", "token", "tskey"} {
+		if strings.Contains(strings.ToLower(js), forbidden) {
+			t.Errorf("State JSON %q contains forbidden token %q", js, forbidden)
 		}
 	}
 }

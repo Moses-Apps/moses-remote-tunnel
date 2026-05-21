@@ -1,17 +1,33 @@
-// Package tunnel embeds a Tailscale Funnel node (via tailscale.com/tsnet) in
-// the same process as the connector's HTTP control server and reverse-proxies
-// inbound public traffic to the in-cluster Moses edge.
+// Package tunnel embeds a Tailscale node (via tailscale.com/tsnet) in the same
+// process as the connector's HTTP control server and reverse-proxies inbound
+// traffic to the in-cluster Moses edge.
 //
 // One process, three jobs (see README.md):
 //   - the HTTP control server + control-panel UI lives in package main;
-//   - this package owns the tsnet node + Funnel listener (the public side);
-//   - this package also owns the reverse proxy that carries Funnel traffic
+//   - this package owns the tsnet node + its listener (the remote-access side);
+//   - this package also owns the reverse proxy that carries that traffic
 //     back to MOSES_EDGE_URL.
 //
-// CHAT-t5d1u.6. The tsnet node identity (and therefore the public
-// https://<node>.<tailnet>.ts.net hostname) is persisted in the state
-// directory — that directory MUST be a mounted volume so the hostname is
-// stable across pod restarts. See helm/templates/pvc.yaml.
+// ACCESS MODE (two axes, orthogonal to exposure scope). The connector serves
+// remote access in one of two modes:
+//   - AccessFunnel ("funnel", the default — unchanged behaviour): the node
+//     enables Tailscale Funnel and is reachable from the PUBLIC internet on a
+//     stable https://<node>.<tailnet>.ts.net URL. Tailscale terminates TLS
+//     upstream; the in-process listener yields plain HTTP connections.
+//   - AccessTailnet ("tailnet", NEW): the node listens on the TAILNET ONLY —
+//     reachable solely by the user's own Tailscale devices, governed by
+//     Tailscale ACLs, with ZERO public-internet exposure. The connector
+//     terminates HTTPS itself using the node's <node>.<tailnet>.ts.net
+//     certificate so Moses's Secure / SameSite=None cookies hold.
+//
+// The access mode and the exposure scope (ScopePlatform vs ScopeApp) are
+// INDEPENDENT axes: any of the four combinations is valid and the scoped
+// reverse proxy is applied identically in both modes.
+//
+// CHAT-t5d1u.6. The tsnet node identity (and therefore the stable
+// https://<node>.<tailnet>.ts.net hostname / MagicDNS name) is persisted in
+// the state directory — that directory MUST be a mounted volume so the
+// hostname is stable across pod restarts. See helm/templates/pvc.yaml.
 //
 // SECURITY: the Tailscale auth key (TS_AUTHKEY) is consumed by tsnet and is
 // NEVER logged, never returned in any status payload, and never echoed back
@@ -30,20 +46,25 @@ import (
 	"sync"
 )
 
-// Provider names the tunnel backend. Today only Tailscale Funnel ships; the
-// constant keeps the status payload self-describing and leaves room for a
-// future second provider without a breaking JSON change.
-const Provider = "tailscale-funnel"
+// Provider names the tunnel backend. The connector always rides a Tailscale
+// node; the constant keeps the status payload self-describing. The access mode
+// (AccessFunnel vs AccessTailnet) is reported separately in State.
+const Provider = "tailscale"
 
 // DefaultStateDir is the on-disk location for the tsnet node state when
 // TS_STATE_DIR is unset. It MUST be backed by a persistent volume in a
 // deployed pod so the public hostname survives restarts.
 const DefaultStateDir = "/var/lib/moses-tunnel/tsnet"
 
-// FunnelPort is the public Funnel port. Tailscale Funnel only accepts 443,
-// 8443 or 10000; 443 is the conventional choice and what the public URL
-// renders without an explicit port suffix.
-const FunnelPort = ":443"
+// ListenPort is the port the connector's tsnet listener binds. Tailscale
+// Funnel only accepts 443, 8443 or 10000; 443 is the conventional choice and
+// what the URL renders without an explicit port suffix. The tailnet-only
+// (AccessTailnet) listener uses the same port for a consistent URL.
+const ListenPort = ":443"
+
+// FunnelPort is the historical name for ListenPort, retained so any external
+// reference keeps compiling. Prefer ListenPort.
+const FunnelPort = ListenPort
 
 // Config is the immutable wiring for a Manager, resolved once from the
 // environment at startup (see ConfigFromEnv).
@@ -65,16 +86,28 @@ type Config struct {
 	// AppPathPrefix is the /apps/<tenant>/<slug>/ prefix of the single app
 	// to expose under ScopeApp. Ignored for ScopePlatform.
 	AppPathPrefix string
+	// AccessMode selects WHERE the connector is reachable: AccessFunnel
+	// (default — the public internet, via Tailscale Funnel) or AccessTailnet
+	// (the tailnet only — private, reachable solely by the user's own
+	// Tailscale devices). It is orthogonal to ExposureScope.
+	AccessMode string
 }
 
 // Funneler abstracts the tsnet node so the Manager can be unit-tested
 // without joining a real tailnet. The production implementation
 // (tsnetFunneler) wraps *tsnet.Server; tests substitute a fake.
+//
+// Despite the historical name, Funneler covers BOTH access modes — the
+// listener it returns is a Funnel listener for AccessFunnel and a
+// tailnet-only TLS listener for AccessTailnet (selected by cfg.AccessMode).
 type Funneler interface {
-	// Start joins the tailnet, enables Funnel, and returns the stable
-	// public URL (https://<node>.<tailnet>.ts.net), the tailnet name, and
-	// a listener for inbound Funnel connections. It must block until the
-	// node is Running.
+	// Start joins the tailnet, opens the listener for the configured access
+	// mode, and returns the stable URL (https://<node>.<tailnet>.ts.net),
+	// the tailnet name, and a listener for inbound connections. It must
+	// block until the node is Running.
+	//
+	// cfg.AccessMode picks the listener: AccessFunnel enables Tailscale
+	// Funnel (public internet); AccessTailnet listens on the tailnet only.
 	//
 	// When cfg.AuthKey is empty Start expects the node to already be
 	// authenticated from persisted state (the interactive-auth path runs
@@ -115,6 +148,10 @@ type State struct {
 	// AppPathPrefix is the app subtree the running tunnel forwards when
 	// ExposureScope is ScopeApp. Empty otherwise.
 	AppPathPrefix string `json:"appPathPrefix,omitempty"`
+	// AccessMode reflects WHERE the running tunnel is reachable: AccessFunnel
+	// (public internet) or AccessTailnet (the tailnet only). Empty before the
+	// first Enable.
+	AccessMode string `json:"accessMode,omitempty"`
 }
 
 // AuthState is a secret-free snapshot of an in-progress interactive Tailscale
@@ -156,6 +193,7 @@ type Manager struct {
 	tailnet   string // resolved tailnet name while running
 	runScope  string // exposure scope the running tunnel was started with
 	runPrefix string // app path prefix the running tunnel forwards (ScopeApp)
+	runMode   string // access mode the running tunnel was started with
 	funneler  Funneler
 	srv       *http.Server
 
@@ -256,6 +294,7 @@ func (m *Manager) Status() State {
 		Tailnet:       m.tailnet,
 		ExposureScope: m.runScope,
 		AppPathPrefix: m.runPrefix,
+		AccessMode:    m.runMode,
 	}
 }
 
@@ -365,6 +404,7 @@ func (m *Manager) Enable(ctx context.Context) error {
 	} else {
 		m.runPrefix = ""
 	}
+	m.runMode = NormalizeAccessMode(cfg.AccessMode)
 	m.srv = srv
 	m.mu.Unlock()
 
@@ -377,7 +417,8 @@ func (m *Manager) Enable(ctx context.Context) error {
 	}
 
 	go func() {
-		log.Printf("tunnel: reverse proxy serving Funnel traffic -> %s (public %s)", cfg.EdgeURL, publicURL)
+		log.Printf("tunnel: reverse proxy serving %s traffic -> %s (url %s)",
+			NormalizeAccessMode(cfg.AccessMode), cfg.EdgeURL, publicURL)
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("tunnel: reverse proxy stopped: %v", err)
 		}
@@ -426,6 +467,7 @@ func (m *Manager) teardown(ctx context.Context, persistOff bool) error {
 	m.tailnet = ""
 	m.runScope = ""
 	m.runPrefix = ""
+	m.runMode = ""
 	m.mu.Unlock()
 
 	if persistOff && persist != nil {

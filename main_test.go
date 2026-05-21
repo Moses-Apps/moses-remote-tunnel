@@ -867,6 +867,163 @@ func TestTunnelConfig_GetCarriesScopeView(t *testing.T) {
 	}
 }
 
+// ─── Access mode: funnel (public) vs tailnet (private) ───────────────────
+
+// TestTunnelConfig_PostAccessMode: a POST that sets accessMode=tailnet
+// persists and is reflected in the secret-free view.
+func TestTunnelConfig_PostAccessMode(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TS_STATE_DIR", dir)
+	t.Setenv("TS_AUTHKEY", "")
+	t.Setenv("MOSES_EDGE_URL", "")
+	t.Setenv("MOSES_TUNNEL_ACCESS_MODE", "")
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	tunnelManager = tunnel.NewManager(tunnel.Config{StateDir: dir})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/config",
+		strings.NewReader(`{"accessMode":"tailnet"}`))
+	rec := httptest.NewRecorder()
+	handleTunnelConfig(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST accessMode: expected 200, got %d body=%q", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Config tunnel.RuntimeConfigView `json:"config"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("parse config response: %v", err)
+	}
+	if resp.Config.AccessMode != tunnel.AccessTailnet {
+		t.Errorf("access mode: got %q want tailnet", resp.Config.AccessMode)
+	}
+	// The Manager must have been refreshed so a subsequent Enable sees it.
+	if tunnelManager.EffectiveConfig().AccessMode != tunnel.AccessTailnet {
+		t.Errorf("Manager not refreshed with the new access mode")
+	}
+	// And the file on disk must hold it.
+	rc, err := tunnel.LoadRuntimeConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadRuntimeConfig: %v", err)
+	}
+	if rc.AccessMode == nil || *rc.AccessMode != "tailnet" {
+		t.Errorf("persisted file should hold the access mode, got %v", rc.AccessMode)
+	}
+}
+
+// TestTunnelConfig_PostRejectsBadAccessMode: an unrecognised accessMode is a
+// 400 — a typo must not silently coerce to public-Funnel exposure.
+func TestTunnelConfig_PostRejectsBadAccessMode(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TS_STATE_DIR", dir)
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	tunnelManager = tunnel.NewManager(tunnel.Config{StateDir: dir})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/config",
+		strings.NewReader(`{"accessMode":"public-ish"}`))
+	rec := httptest.NewRecorder()
+	handleTunnelConfig(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad accessMode: expected 400, got %d body=%q", rec.Code, rec.Body.String())
+	}
+	// Nothing must have been persisted.
+	if _, err := os.Stat(filepath.Join(dir, "runtime-config.json")); !os.IsNotExist(err) {
+		t.Errorf("a rejected POST must not persist a config file (stat err=%v)", err)
+	}
+}
+
+// TestTunnelConfig_GetCarriesAccessModeView: GET reports the default funnel
+// access mode when nothing else is set — zero behaviour change.
+func TestTunnelConfig_GetCarriesAccessModeView(t *testing.T) {
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	t.Setenv("MOSES_TUNNEL_ACCESS_MODE", "")
+	tunnelManager = tunnel.NewManager(tunnel.Config{
+		AuthKey: "k", EdgeURL: "http://edge.local",
+	})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/tunnel/config", nil)
+	rec := httptest.NewRecorder()
+	handleTunnelConfig(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET config: expected 200, got %d", rec.Code)
+	}
+	var resp struct {
+		Config tunnel.RuntimeConfigView `json:"config"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("parse GET config: %v", err)
+	}
+	if resp.Config.AccessMode != tunnel.AccessFunnel {
+		t.Errorf("GET config access mode: got %q want funnel", resp.Config.AccessMode)
+	}
+}
+
+// TestTunnelConfig_PostAccessModeAndScopeCompose: a single POST may set both
+// the access mode and the exposure scope — they are independent axes.
+func TestTunnelConfig_PostAccessModeAndScopeCompose(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TS_STATE_DIR", dir)
+	t.Setenv("MOSES_TUNNEL_SCOPE", "")
+	t.Setenv("MOSES_TUNNEL_APP_PATH", "")
+	t.Setenv("MOSES_TUNNEL_ACCESS_MODE", "")
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	tunnelManager = tunnel.NewManager(tunnel.Config{StateDir: dir})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	body := `{"accessMode":"tailnet","exposureScope":"app","appPathPrefix":"/apps/acme/notes"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/config", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	handleTunnelConfig(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST access+scope: expected 200, got %d body=%q", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Config tunnel.RuntimeConfigView `json:"config"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("parse config response: %v", err)
+	}
+	if resp.Config.AccessMode != tunnel.AccessTailnet {
+		t.Errorf("access mode: got %q want tailnet", resp.Config.AccessMode)
+	}
+	if resp.Config.ExposureScope != tunnel.ScopeApp {
+		t.Errorf("exposure scope: got %q want app", resp.Config.ExposureScope)
+	}
+	if resp.Config.AppPathPrefix != "/apps/acme/notes/" {
+		t.Errorf("app path prefix: got %q", resp.Config.AppPathPrefix)
+	}
+}
+
+// TestStatus_IncludesAccessModeInConfigView: GET /api/v1/status carries the
+// resolved access mode in its config view.
+func TestStatus_IncludesAccessModeInConfigView(t *testing.T) {
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	t.Setenv("MOSES_TUNNEL_ACCESS_MODE", "")
+	tunnelManager = tunnel.NewManager(tunnel.Config{
+		AuthKey: "k", EdgeURL: "http://edge.local", AccessMode: tunnel.AccessTailnet,
+	})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	rec := httptest.NewRecorder()
+	handleStatus(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status: expected 200, got %d", rec.Code)
+	}
+	var body struct {
+		Config tunnel.RuntimeConfigView `json:"config"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("parse status body: %v", err)
+	}
+	if body.Config.AccessMode != tunnel.AccessTailnet {
+		t.Errorf("status config.accessMode: got %q want tailnet", body.Config.AccessMode)
+	}
+}
+
 // ─── Feature C: edge auto-detect + interactive auth endpoints ─────────────
 
 // TestEdgeDetect_PrefersEnv: when MOSES_EDGE_URL is injected the edge-detect

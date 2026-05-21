@@ -21,7 +21,7 @@
   <div class="app">
     <header class="header">
       <h1>Moses Tunnel</h1>
-      <p>Expose this Moses install to the public internet via a reverse tunnel</p>
+      <p>Reach this Moses install remotely &mdash; publicly, or privately over your own Tailscale network</p>
     </header>
 
     <main class="main" id="main">
@@ -41,16 +41,17 @@
         <p class="action-error" id="action-error" hidden></p>
       </section>
 
-      <!-- Public URL + QR (shown only when online) -------------------------- -->
+      <!-- Connector URL + QR (shown only when online) ----------------------- -->
       <section class="card" id="url-card" hidden>
-        <h2>Your public URL</h2>
+        <h2 id="url-card-title">Your public URL</h2>
+        <p class="url-reach" id="url-reach"></p>
         <div class="url-row">
           <a class="url-link mono" id="url-link" target="_blank" rel="noopener noreferrer">&mdash;</a>
-          <button class="btn-copy" id="btn-copy" type="button" title="Copy public URL">Copy</button>
+          <button class="btn-copy" id="btn-copy" type="button" title="Copy the connector URL">Copy</button>
         </div>
         <div class="qr-wrap">
-          <canvas id="qr" width="200" height="200" aria-label="QR code for the public URL"></canvas>
-          <p class="qr-caption">Scan to open on a phone</p>
+          <canvas id="qr" width="200" height="200" aria-label="QR code for the connector URL"></canvas>
+          <p class="qr-caption" id="qr-caption">Scan to open on a phone</p>
         </div>
       </section>
 
@@ -95,53 +96,121 @@
             </div>
           </li>
 
-          <!-- STEP 2 — Enable Funnel in the Tailscale ACL (irreducible manual) -->
+          <!-- STEP 2 — Choose the access mode, then a mode-conditional step -->
           <li class="step" id="step-2" data-step="2">
             <div class="step-mark" id="step-2-mark">2</div>
             <div class="step-body">
-              <h3 class="step-title">Turn on Funnel in your Tailscale admin</h3>
+              <h3 class="step-title">Choose how to reach Moses</h3>
               <p class="step-text">
-                Funnel is what makes your tunnel reachable from the public
-                internet. It is <strong>off by default</strong> &mdash; this is
-                the one step the connector cannot do for you.
+                Two ways to reach this Moses install &mdash; pick the one that
+                matches who needs access.
               </p>
-              <ol class="manual-list">
-                <li>Open your <a href="https://login.tailscale.com/admin/acls/file" target="_blank" rel="noopener noreferrer">Tailscale admin console &rarr; Access controls</a>.</li>
-                <li>
-                  Tailscale offers a one-click <strong>&ldquo;Add Funnel to
-                  policy&rdquo;</strong> action right there &mdash; use it and
-                  skip to step&nbsp;4. To edit by hand instead, paste the
-                  snippet below into the policy file. It is a top-level key; if
-                  a <code>nodeAttrs</code> key already exists, add just the
-                  inner <code>{ &hellip; }</code> object to its array.
-                </li>
-                <li><strong>Save</strong> the policy file.</li>
-              </ol>
-              <div class="code-block">
-                <pre id="acl-snippet"><code>"nodeAttrs": [
+              <div class="scope-options" id="access-options">
+                <label class="scope-option">
+                  <input type="radio" name="access" value="tailnet" id="access-tailnet">
+                  <span class="scope-option-body">
+                    <span class="scope-option-title">Private — my Tailscale network only</span>
+                    <span class="scope-option-desc">
+                      Reachable only from your own Tailscale devices. Never
+                      exposed to the public internet. Each device needs the
+                      Tailscale app installed &mdash; that is the tradeoff.
+                    </span>
+                  </span>
+                </label>
+                <label class="scope-option">
+                  <input type="radio" name="access" value="funnel" id="access-funnel" checked>
+                  <span class="scope-option-body">
+                    <span class="scope-option-title">Public — anyone with the link</span>
+                    <span class="scope-option-desc">
+                      Reachable from the public internet via Tailscale Funnel.
+                      No Tailscale app needed on the visiting device.
+                    </span>
+                  </span>
+                </label>
+              </div>
+
+              <!-- 2a — FUNNEL mode: enable Funnel in the Tailscale ACL. -->
+              <div class="access-block" id="access-block-funnel">
+                <h4 class="substep-title">Turn on Funnel in your Tailscale admin</h4>
+                <p class="step-text">
+                  Funnel is what makes your tunnel reachable from the public
+                  internet. It is <strong>off by default</strong> &mdash; this
+                  is the one step the connector cannot do for you.
+                </p>
+                <ol class="manual-list">
+                  <li>Open your <a href="https://login.tailscale.com/admin/acls/file" target="_blank" rel="noopener noreferrer">Tailscale admin console &rarr; Access controls</a>.</li>
+                  <li>
+                    Tailscale offers a one-click <strong>&ldquo;Add Funnel to
+                    policy&rdquo;</strong> action right there &mdash; use it and
+                    skip to step&nbsp;4. To edit by hand instead, paste the
+                    snippet below into the policy file. It is a top-level key; if
+                    a <code>nodeAttrs</code> key already exists, add just the
+                    inner <code>{ &hellip; }</code> object to its array.
+                  </li>
+                  <li><strong>Save</strong> the policy file.</li>
+                </ol>
+                <div class="code-block">
+                  <pre id="acl-snippet"><code>"nodeAttrs": [
   {
     "target": ["autogroup:member"],
     "attr":   ["funnel"],
   },
 ],</code></pre>
-                <button class="btn-copy" id="btn-copy-acl" type="button">Copy</button>
+                  <button class="btn-copy" id="btn-copy-acl" type="button">Copy</button>
+                </div>
+                <p class="step-text">
+                  This grants Funnel to <strong>all your Tailscale nodes</strong>
+                  &mdash; fine for a personal setup; to limit it to this connector
+                  only, target a node tag instead. The tailnet also needs
+                  <strong>MagicDNS</strong> and <strong>HTTPS certificates</strong>
+                  enabled (admin console &rarr; DNS) &mdash; Tailscale provisions
+                  the certificates automatically. Full detail:
+                  <a href="https://tailscale.com/kb/1223/funnel" target="_blank" rel="noopener noreferrer">Tailscale Funnel guide</a>
+                  and the
+                  <a href="https://tailscale.com/docs/reference/syntax/policy-file" target="_blank" rel="noopener noreferrer">policy-file syntax reference</a>.
+                </p>
+                <div class="step-actions">
+                  <label class="check-confirm">
+                    <input type="checkbox" id="funnel-confirm">
+                    <span>I have enabled the <code>funnel</code> attribute in my Tailscale ACL</span>
+                  </label>
+                </div>
               </div>
-              <p class="step-text">
-                This grants Funnel to <strong>all your Tailscale nodes</strong>
-                &mdash; fine for a personal setup; to limit it to this connector
-                only, target a node tag instead. The tailnet also needs
-                <strong>MagicDNS</strong> and <strong>HTTPS certificates</strong>
-                enabled (admin console &rarr; DNS) &mdash; Tailscale provisions
-                the certificates automatically. Full detail:
-                <a href="https://tailscale.com/kb/1223/funnel" target="_blank" rel="noopener noreferrer">Tailscale Funnel guide</a>
-                and the
-                <a href="https://tailscale.com/docs/reference/syntax/policy-file" target="_blank" rel="noopener noreferrer">policy-file syntax reference</a>.
-              </p>
-              <div class="step-actions">
-                <label class="check-confirm">
-                  <input type="checkbox" id="funnel-confirm">
-                  <span>I have enabled the <code>funnel</code> attribute in my Tailscale ACL</span>
-                </label>
+
+              <!-- 2b — TAILNET mode: device + ACL guidance. No public exposure. -->
+              <div class="access-block" id="access-block-tailnet" hidden>
+                <h4 class="substep-title">Reach it from your Tailscale devices</h4>
+                <p class="step-text">
+                  In private mode the connector stays on your tailnet &mdash;
+                  <strong>never on the public internet</strong>. Tailscale ACLs
+                  are the firewall. There is no public step to do; just two
+                  things to know:
+                </p>
+                <ol class="manual-list">
+                  <li>
+                    Every device that should reach Moses must have the
+                    <a href="https://tailscale.com/download" target="_blank" rel="noopener noreferrer">Tailscale client</a>
+                    installed and be signed in to <strong>this same tailnet</strong>.
+                    Open the connector's URL (shown once it is online) from any
+                    of them.
+                  </li>
+                  <li>
+                    By default every member of your tailnet can reach the
+                    connector. To restrict it &mdash; e.g. only certain users or
+                    tagged devices &mdash; add an
+                    <a href="https://tailscale.com/kb/1018/acls" target="_blank" rel="noopener noreferrer">ACL grant</a>
+                    in your <a href="https://login.tailscale.com/admin/acls/file" target="_blank" rel="noopener noreferrer">Tailscale admin console</a>
+                    targeting this node. This is optional.
+                  </li>
+                </ol>
+                <p class="step-text">
+                  The tailnet still needs <strong>MagicDNS</strong> and
+                  <strong>HTTPS certificates</strong> enabled (admin console
+                  &rarr; DNS) so the connector can serve a valid certificate on
+                  its <code>&lt;node&gt;.&lt;tailnet&gt;.ts.net</code> name.
+                  Tailscale provisions the certificate automatically. No
+                  <code>funnel</code> ACL attribute is needed in this mode.
+                </p>
               </div>
             </div>
           </li>

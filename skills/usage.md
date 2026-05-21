@@ -2,51 +2,67 @@
 
 ## What this app is
 
-Moses Tunnel is a **connector app**: a Moses-deployed app that exposes the
-whole Moses platform to the public internet through a Tailscale Funnel reverse
-tunnel. It is a single Go binary that runs an HTTP control panel, an embedded
-Tailscale node (`tailscale.com/tsnet`), and a reverse proxy to the in-cluster
-Moses edge.
+Moses Tunnel is a **connector app**: a Moses-deployed app that gives the Moses
+platform remote access through an embedded Tailscale node. It is a single Go
+binary that runs an HTTP control panel, an embedded Tailscale node
+(`tailscale.com/tsnet`), and a reverse proxy to the in-cluster Moses edge.
 
 It is **not** a code-generation template — it is a finished app. Do not treat
 it like a scaffold to fill in.
 
-## ⚠️ Before you touch the tunnel
+## ⚠️ Before you touch the tunnel — two independent axes
 
-Enabling the tunnel exposes part of the platform to the public internet. The
-**exposure scope** governs how much:
+Enabling the connector makes part of the platform remotely reachable. **Two
+orthogonal axes** govern this:
+
+**Access mode** — *where* it is reachable:
+
+- `funnel` (default) — the **public internet**, via Tailscale Funnel. Anyone
+  with the URL can reach it; needs the `funnel` node-attribute in the
+  Tailscale ACL.
+- `tailnet` — the **tailnet only**: reachable solely by the user's own
+  Tailscale devices, governed by Tailscale ACLs, with zero public-internet
+  exposure. The connector terminates HTTPS itself with the node's
+  `<node>.<tailnet>.ts.net` certificate (via `tsnet.Server.ListenTLS`).
+
+**Exposure scope** — *how much* of the platform is reachable (applies in both
+access modes):
 
 - `platform` (default) — the **entire platform**: every workspace, app, and
   admin page. Anyone with the URL hits the Moses login.
 - `app` — **one designated deployed app** only (`/apps/<tenant>/<slug>/`),
   plus the minimal platform-API subset a deployed app needs
   (`/api/v1/apps/...`, `/api/v1/browser-logs`). Every other path is `404`'d at
-  the connector. `app` scope works cleanly for a public-access, self-contained
-  app; a `tenant`/`restricted` app still needs the platform login (not exposed
-  in `app` scope) and may not fully work.
+  the connector. `app` scope works cleanly for a self-contained app; a
+  `tenant`/`restricted` app still needs the platform login (not exposed in
+  `app` scope) and may not fully work.
 
-Treat enable/disable as a security-sensitive action. The tunnel is opt-in: it
-never auto-enables on a fresh deploy unless `MOSES_TUNNEL_AUTOSTART` is set (or
-the persisted file records `enabled: true`).
+Treat enable/disable as a security-sensitive action. The connector is opt-in:
+it never auto-enables on a fresh deploy unless `MOSES_TUNNEL_AUTOSTART` is set
+(or the persisted file records `enabled: true`).
 
-Scoped or not, traffic always goes through the Moses edge — the gateway
-ForwardAuth and per-app access checks stay enforced. Scoping narrows what is
-reachable; it never bypasses platform auth.
+Whatever the access mode or scope, traffic always goes through the Moses edge —
+the gateway ForwardAuth and per-app access checks stay enforced. Neither axis
+bypasses platform auth.
 
 ## Control endpoints
 
 All under `MOSES_BASE_PATH` (bare path when unset):
 
 - `GET  /api/v1/status` — `{ enabled, running, publicURL, provider, tailnet,
-  exposureScope, appPathPrefix }` plus a secret-free `config` view. Never
-  returns the auth key.
+  exposureScope, appPathPrefix, accessMode }` plus a secret-free `config`
+  view. Never returns the auth key.
 - `GET  /api/v1/tunnel/config` — `{ authKeyConfigured, edgeURLConfigured,
-  edgeURL, hostname, exposureScope, appPathPrefix }`. Never returns the key.
+  edgeURL, hostname, exposureScope, appPathPrefix, accessMode }`. Never
+  returns the key.
 - `POST /api/v1/tunnel/config` — persist runtime config; body `{ tsAuthKey?,
-  edgeURL?, hostname?, exposureScope?, appPathPrefix? }`, merged (only supplied
-  fields update). `exposureScope` must be `platform` or `app`; `app` scope
-  requires an `/apps/...` `appPathPrefix` or the save is rejected `400`.
-- `POST /api/v1/tunnel/enable` — start the Funnel + reverse proxy. Idempotent.
+  edgeURL?, hostname?, exposureScope?, appPathPrefix?, accessMode? }`, merged
+  (only supplied fields update). `exposureScope` must be `platform` or `app`;
+  `app` scope requires an `/apps/...` `appPathPrefix` or the save is rejected
+  `400`. `accessMode` must be `funnel` or `tailnet`; an unrecognised value is
+  rejected `400`.
+- `POST /api/v1/tunnel/enable` — start the tsnet listener (Funnel or
+  tailnet-only, per `accessMode`) + reverse proxy. Idempotent.
 - `POST /api/v1/tunnel/disable` — stop them. Idempotent.
 - `GET  /api/v1/tunnel/edge-detect` — auto-detect the in-cluster edge URL
   (`{ detected, source, edgeURL, label }`); a platform-injected
@@ -120,10 +136,14 @@ be (re)configured from its UI without a `helm upgrade`.
    hostname is derived from the node identity stored there; lose it and the
    URL changes on every restart. The Helm chart's PVC + `Recreate` strategy
    exist for this reason — do not switch to `emptyDir` or `RollingUpdate`.
-4. **Prefer tsnet over the `tailscale` CLI.** `tsnet.ListenFunnel` does the
-   job; there is no `tailscaled` sidecar. Only fall back to the CLI if a
-   future tsnet release genuinely drops Funnel support.
-5. Keep `registerAPIRoutes` the single route source, and keep the
+4. **Prefer tsnet over the `tailscale` CLI.** `tsnet.ListenFunnel` (funnel
+   mode) and `tsnet.ListenTLS` (tailnet mode) do the job; there is no
+   `tailscaled` sidecar. Only fall back to the CLI if a future tsnet release
+   genuinely drops these APIs.
+5. **`funnel` stays the default.** An unset `accessMode` resolves to `funnel`
+   (`NormalizeAccessMode`) — zero behaviour change for existing deploys. The
+   access mode is orthogonal to the exposure scope; both axes compose.
+6. Keep `registerAPIRoutes` the single route source, and keep the
    `enforceTenantMatch` guard on mutating endpoints.
 
 ## Adding a control endpoint

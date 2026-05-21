@@ -4,12 +4,27 @@
 // works against the Funneler interface so the rest of the package (and its
 // tests) stays tailnet-free.
 //
-// tsnet-vs-CLI (CHAT-t5d1u.6): tsnet.Server exposes ListenFunnel directly,
-// which is exactly what this connector needs — embed a node, enable Funnel,
-// get a stable net.Listener for public traffic. There is therefore no reason
-// to fall back to the `tailscaled` + `tailscale funnel` CLI pattern: tsnet
-// genuinely does Funnel. The CLI fallback documented in the README is the
-// contingency if a future tsnet release drops ListenFunnel; it is not used.
+// tsnet-vs-CLI (CHAT-t5d1u.6): tsnet.Server exposes ListenFunnel AND ListenTLS
+// directly, which is exactly what this connector needs — embed a node, open a
+// listener, get a stable net.Listener. There is therefore no reason to fall
+// back to the `tailscaled` + `tailscale funnel` CLI pattern: tsnet genuinely
+// does both access modes. The CLI fallback documented in the README is the
+// contingency if a future tsnet release drops these; it is not used.
+//
+// ACCESS MODE — listener selection. The two access modes use two tsnet APIs:
+//
+//   - AccessFunnel  → Server.ListenFunnel("tcp", ":443"). Tailscale Funnel
+//     announces the node on the PUBLIC internet. Tailscale terminates TLS
+//     upstream, so the returned listener yields plain HTTP connections.
+//
+//   - AccessTailnet → Server.ListenTLS("tcp", ":443"). The node listens on
+//     the TAILNET ONLY — no public exposure. ListenTLS wraps the tailnet
+//     listener in a tls.Config whose GetCertificate serves the node's real
+//     <node>.<tailnet>.ts.net certificate (via LocalClient().GetCertificate).
+//     The connector therefore terminates HTTPS itself, so Moses's Secure /
+//     SameSite=None cookies hold for tailnet members. ListenTLS additionally
+//     requires MagicDNS + HTTPS certificates enabled in the tailnet — it
+//     returns a clear error if they are not, which the panel surfaces.
 //
 // INTERACTIVE AUTH (Feature C). tsnet.Server.Up blocks until the node is
 // Running, so it cannot surface a login URL for a node with no pre-set auth
@@ -17,7 +32,8 @@
 // the login URL from the LocalClient status while the backend is in the
 // "NeedsLogin" state — the user opens that URL once, authorizes the node, and
 // tsnet persists the node creds in the state directory (Ephemeral=false) so a
-// later Enable (and pod restarts) need no key at all.
+// later Enable (and pod restarts) need no key at all. Interactive auth is
+// orthogonal to the access mode — it works identically in both.
 package tunnel
 
 import (
@@ -53,8 +69,13 @@ func newServer(cfg Config, authKey string) *tsnet.Server {
 	}
 }
 
-// Start joins the tailnet, brings the node Up, derives the stable public URL
-// from the node's MagicDNS name, and opens the Funnel listener on :443.
+// Start joins the tailnet, brings the node Up, derives the stable URL from the
+// node's MagicDNS name, and opens the listener for the configured access mode.
+//
+// cfg.AccessMode selects the listener:
+//   - AccessFunnel  → ListenFunnel(":443") — public-internet exposure.
+//   - AccessTailnet → ListenTLS(":443")    — tailnet-only, HTTPS terminated
+//     here with the node's own <node>.<tailnet>.ts.net certificate.
 //
 // When cfg.AuthKey is empty Start expects the node to already be authenticated
 // — either from a prior interactive login persisted in the state dir, or via
@@ -81,15 +102,30 @@ func (t *tsnetFunneler) Start(ctx context.Context, cfg Config) (string, string, 
 
 	publicURL, tailnet := publicURLFromStatus(status)
 
-	// ListenFunnel enables Funnel and returns a listener for public traffic.
-	// TLS is terminated by Tailscale; the listener yields plain HTTP conns.
-	ln, err := t.srv.ListenFunnel("tcp", FunnelPort)
+	ln, err := t.listenForMode(cfg)
 	if err != nil {
 		_ = t.srv.Close()
 		t.srv = nil
 		return "", "", nil, err
 	}
 	return publicURL, tailnet, ln, nil
+}
+
+// listenForMode opens the inbound listener for the configured access mode.
+//
+//   - AccessFunnel: ListenFunnel enables Tailscale Funnel and returns a
+//     listener for PUBLIC traffic. TLS is terminated by Tailscale upstream;
+//     the listener yields plain HTTP connections.
+//   - AccessTailnet: ListenTLS announces ONLY on the tailnet and returns a
+//     TLS listener wrapping the tailnet listener — HTTPS is terminated here
+//     with the node's <node>.<tailnet>.ts.net certificate. ListenTLS requires
+//     MagicDNS + HTTPS certs enabled in the tailnet and returns a descriptive
+//     error otherwise.
+func (t *tsnetFunneler) listenForMode(cfg Config) (net.Listener, error) {
+	if NormalizeAccessMode(cfg.AccessMode) == AccessTailnet {
+		return t.srv.ListenTLS("tcp", ListenPort)
+	}
+	return t.srv.ListenFunnel("tcp", ListenPort)
 }
 
 // BeginAuth starts a tsnet node WITHOUT an auth key (non-blocking) and kicks

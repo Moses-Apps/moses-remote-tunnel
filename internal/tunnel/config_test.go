@@ -442,6 +442,130 @@ func TestRuntimeConfig_ScopeRoundTrip(t *testing.T) {
 	}
 }
 
+// ─── Access mode: funnel (public) vs tailnet (private) ───────────────────
+
+// TestNormalizeAccessMode covers the access-mode coercion matrix: only
+// "tailnet" maps to AccessTailnet; everything else (including "", typos)
+// defaults to AccessFunnel — zero behaviour change for unset config.
+func TestNormalizeAccessMode(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"tailnet", AccessTailnet}, {"TAILNET", AccessTailnet}, {"  tailnet  ", AccessTailnet},
+		{"funnel", AccessFunnel}, {"", AccessFunnel},
+		{"public", AccessFunnel}, {"private", AccessFunnel}, {"nonsense", AccessFunnel},
+	}
+	for _, tc := range cases {
+		if got := NormalizeAccessMode(tc.in); got != tc.want {
+			t.Errorf("NormalizeAccessMode(%q): got %q want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestEnvConfig_AccessModeDefaults: unset MOSES_TUNNEL_ACCESS_MODE → the safe
+// public-Funnel default; an explicit "tailnet" is read through.
+func TestEnvConfig_AccessModeDefaults(t *testing.T) {
+	t.Setenv(EnvAccessMode, "")
+	if cfg := EnvConfig(); cfg.AccessMode != AccessFunnel {
+		t.Errorf("default access mode: got %q want %q", cfg.AccessMode, AccessFunnel)
+	}
+
+	t.Setenv(EnvAccessMode, "tailnet")
+	if cfg := EnvConfig(); cfg.AccessMode != AccessTailnet {
+		t.Errorf("env access mode: got %q want tailnet", cfg.AccessMode)
+	}
+}
+
+// TestApplyRuntimeConfig_AccessModeFileOverridesEnv: the file layer's access
+// mode overrides the env layer; an absent value leaves env (defaulted).
+func TestApplyRuntimeConfig_AccessModeFileOverridesEnv(t *testing.T) {
+	env := Config{AccessMode: AccessFunnel}
+	got := ApplyRuntimeConfig(env, RuntimeConfig{AccessMode: strptr("tailnet")})
+	if got.AccessMode != AccessTailnet {
+		t.Errorf("access mode: file should override env, got %q", got.AccessMode)
+	}
+
+	// An absent access mode in the file → env value.
+	got = ApplyRuntimeConfig(Config{AccessMode: AccessTailnet}, RuntimeConfig{})
+	if got.AccessMode != AccessTailnet {
+		t.Errorf("absent file access mode should keep env, got %q", got.AccessMode)
+	}
+
+	// An env with no access mode at all still resolves to the safe default.
+	got = ApplyRuntimeConfig(Config{}, RuntimeConfig{})
+	if got.AccessMode != AccessFunnel {
+		t.Errorf("empty env access mode should default to funnel, got %q", got.AccessMode)
+	}
+}
+
+// TestBuildRuntimeConfigView_CarriesAccessMode: the secret-free view surfaces
+// the resolved access mode so the panel can render it.
+func TestBuildRuntimeConfigView_CarriesAccessMode(t *testing.T) {
+	if v := BuildRuntimeConfigView(Config{AccessMode: "tailnet"}); v.AccessMode != AccessTailnet {
+		t.Errorf("view access mode: got %q want tailnet", v.AccessMode)
+	}
+	// An unset access mode resolves to the funnel default in the view.
+	if v := BuildRuntimeConfigView(Config{}); v.AccessMode != AccessFunnel {
+		t.Errorf("view access mode default: got %q want funnel", v.AccessMode)
+	}
+}
+
+// TestRuntimeConfig_AccessModeRoundTrip: the access mode survives a save/load.
+func TestRuntimeConfig_AccessModeRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := SaveRuntimeConfig(dir, RuntimeConfig{AccessMode: strptr("tailnet")}); err != nil {
+		t.Fatalf("SaveRuntimeConfig: %v", err)
+	}
+	got, err := LoadRuntimeConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadRuntimeConfig: %v", err)
+	}
+	if got.AccessMode == nil || *got.AccessMode != "tailnet" {
+		t.Errorf("access mode round-trip: got %v", got.AccessMode)
+	}
+}
+
+// TestRuntimeConfig_AccessModeMergePreservesOtherFields: a patch that sets only
+// the access mode does not wipe the persisted auth key / edge URL / scope.
+func TestRuntimeConfig_AccessModeMergePreservesOtherFields(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := SaveRuntimeConfig(dir, RuntimeConfig{
+		TSAuthKey:     strptr("tskey-keep"),
+		EdgeURL:       strptr("http://edge.local"),
+		ExposureScope: strptr("app"),
+		AppPathPrefix: strptr("/apps/t/x/"),
+	}); err != nil {
+		t.Fatalf("seed save: %v", err)
+	}
+	merged, err := SaveRuntimeConfig(dir, RuntimeConfig{AccessMode: strptr("tailnet")})
+	if err != nil {
+		t.Fatalf("patch save: %v", err)
+	}
+	if merged.AccessMode == nil || *merged.AccessMode != "tailnet" {
+		t.Errorf("merge: access mode not updated, got %v", merged.AccessMode)
+	}
+	if merged.TSAuthKey == nil || *merged.TSAuthKey != "tskey-keep" {
+		t.Errorf("merge: auth key should survive an access-mode-only patch, got %v", merged.TSAuthKey)
+	}
+	if merged.ExposureScope == nil || *merged.ExposureScope != "app" {
+		t.Errorf("merge: exposure scope should survive an access-mode-only patch, got %v", merged.ExposureScope)
+	}
+}
+
+// TestBuildRuntimeConfigView_SecretFreeWithAccessMode: adding the access-mode
+// field must not let the secret-free view leak the auth key.
+func TestBuildRuntimeConfigView_SecretFreeWithAccessMode(t *testing.T) {
+	view := BuildRuntimeConfigView(Config{
+		AuthKey:    "tskey-SECRET-canary",
+		AccessMode: "tailnet",
+	})
+	js := mustJSON(t, view)
+	if containsAny(js, "tskey-SECRET-canary", "tsAuthKey", "TS_AUTHKEY") {
+		t.Errorf("SECURITY: RuntimeConfigView JSON leaked a secret: %s", js)
+	}
+}
+
 // TestBuildPublicURL covers MagicDNS-name normalisation: trailing dot, scheme
 // prefixes, and the empty case.
 func TestBuildPublicURL(t *testing.T) {

@@ -7,9 +7,10 @@
 // CONFIG LAYERING (CHAT-t5d1u.6 runtime-config). The connector resolves its
 // effective Config from TWO layers:
 //
-//	env layer  — TS_AUTHKEY / MOSES_EDGE_URL / TS_HOSTNAME, wired once at
-//	             deploy time via the Helm chart. This is the deploy-time
-//	             default / fallback.
+//	env layer  — TS_AUTHKEY / MOSES_EDGE_URL / TS_HOSTNAME /
+//	             MOSES_TUNNEL_SCOPE / MOSES_TUNNEL_APP_PATH /
+//	             MOSES_TUNNEL_ACCESS_MODE, wired once at deploy time via the
+//	             Helm chart. This is the deploy-time default / fallback.
 //	file layer — a small JSON file (runtime-config.json) inside the tsnet
 //	             state directory, written by the control-panel UI at runtime.
 //	             A deployed connector can therefore be (re)configured without
@@ -48,7 +49,31 @@ const (
 	// EnvAppPath is the deploy-time default app path prefix for "app" scope,
 	// e.g. /apps/<tenant>/<slug>/.
 	EnvAppPath = "MOSES_TUNNEL_APP_PATH"
+	// EnvAccessMode is the deploy-time default access mode ("funnel" or
+	// "tailnet"). Empty / unrecognised falls back to AccessFunnel.
+	EnvAccessMode = "MOSES_TUNNEL_ACCESS_MODE"
 )
+
+// Access modes. AccessFunnel exposes the connector on the PUBLIC internet via
+// Tailscale Funnel (the historical behaviour). AccessTailnet listens on the
+// TAILNET ONLY — the connector is reachable solely by the user's own Tailscale
+// devices, governed by Tailscale ACLs, with zero public-internet exposure.
+const (
+	AccessFunnel  = "funnel"
+	AccessTailnet = "tailnet"
+)
+
+// NormalizeAccessMode coerces an arbitrary string to a known access mode. An
+// empty or unrecognised value defaults to AccessFunnel — the safe historical
+// behaviour (and zero behaviour change for existing deploys / unset config).
+func NormalizeAccessMode(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case AccessTailnet:
+		return AccessTailnet
+	default:
+		return AccessFunnel
+	}
+}
 
 // Exposure scopes. ScopePlatform forwards ALL inbound Funnel traffic to the
 // edge (the historical behaviour — the whole platform is reachable).
@@ -131,6 +156,10 @@ type RuntimeConfig struct {
 	// AppPathPrefix is the /apps/<tenant>/<slug>/ prefix of the single app
 	// to expose when ExposureScope is "app". Ignored for "platform" scope.
 	AppPathPrefix *string `json:"appPathPrefix,omitempty"`
+	// AccessMode selects WHERE the connector is reachable: "funnel" (default —
+	// the public internet) or "tailnet" (the tailnet only — private). It is
+	// orthogonal to ExposureScope.
+	AccessMode *string `json:"accessMode,omitempty"`
 }
 
 // RuntimeConfigView is the secret-free projection of the persisted runtime
@@ -153,6 +182,8 @@ type RuntimeConfigView struct {
 	// AppPathPrefix is the resolved app path prefix (only meaningful for
 	// "app" scope; empty otherwise).
 	AppPathPrefix string `json:"appPathPrefix"`
+	// AccessMode is the resolved access mode ("funnel" or "tailnet").
+	AccessMode string `json:"accessMode"`
 }
 
 // runtimeConfigPath returns the absolute path of the persisted runtime-config
@@ -255,6 +286,9 @@ func mergeRuntimeConfig(base, patch RuntimeConfig) RuntimeConfig {
 	if patch.AppPathPrefix != nil {
 		merged.AppPathPrefix = patch.AppPathPrefix
 	}
+	if patch.AccessMode != nil {
+		merged.AccessMode = patch.AccessMode
+	}
 	return merged
 }
 
@@ -273,6 +307,7 @@ func EnvConfig() Config {
 		EdgeURL:       strings.TrimSpace(os.Getenv(EnvEdgeURL)),
 		ExposureScope: NormalizeScope(os.Getenv(EnvScope)),
 		AppPathPrefix: NormalizeAppPathPrefix(os.Getenv(EnvAppPath)),
+		AccessMode:    NormalizeAccessMode(os.Getenv(EnvAccessMode)),
 	}
 }
 
@@ -315,10 +350,20 @@ func ApplyRuntimeConfig(env Config, rc RuntimeConfig) Config {
 		// empty string in the file is honoured.
 		out.AppPathPrefix = NormalizeAppPathPrefix(*rc.AppPathPrefix)
 	}
+	if rc.AccessMode != nil {
+		// NormalizeAccessMode coerces any value (including "") to a known
+		// mode, so the file layer always yields a valid access mode.
+		out.AccessMode = NormalizeAccessMode(*rc.AccessMode)
+	}
 	// Defence in depth: an env layer that never set a scope still resolves
 	// to a valid one.
 	if out.ExposureScope == "" {
 		out.ExposureScope = ScopePlatform
+	}
+	// Likewise for the access mode — an unset env layer resolves to the safe
+	// public-Funnel default.
+	if out.AccessMode == "" {
+		out.AccessMode = AccessFunnel
 	}
 	return out
 }
@@ -347,6 +392,7 @@ func BuildRuntimeConfigView(effective Config) RuntimeConfigView {
 		Hostname:          strings.TrimSpace(effective.Hostname),
 		ExposureScope:     NormalizeScope(effective.ExposureScope),
 		AppPathPrefix:     NormalizeAppPathPrefix(effective.AppPathPrefix),
+		AccessMode:        NormalizeAccessMode(effective.AccessMode),
 	}
 }
 

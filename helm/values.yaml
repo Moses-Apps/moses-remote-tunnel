@@ -56,7 +56,7 @@ edge:
   # url — absolute URL of the Moses edge service. Empty => runtime auto-detect.
   url: ""
 
-# exposure — how much of the Moses platform the tunnel makes public.
+# exposure — how much of the Moses platform the tunnel makes reachable.
 #   scope: "platform" (default) forwards ALL inbound tunnel traffic to the edge
 #          — the whole platform is reachable behind the Moses login.
 #   scope: "app" forwards ONLY one designated deployed app's /apps/<tenant>/
@@ -68,6 +68,21 @@ exposure:
   scope: "platform"
   # appPath — the /apps/<tenant>/<slug>/ prefix to expose when scope is "app".
   appPath: ""
+
+# access — WHERE the connector is reachable. Orthogonal to exposure.scope.
+#   mode: "funnel" (default) — Tailscale Funnel: reachable from the PUBLIC
+#         internet on a stable https://<node>.<tailnet>.ts.net URL. The user
+#         must enable the "funnel" node-attribute in their Tailscale ACL.
+#   mode: "tailnet" — the connector listens on the TAILNET ONLY: reachable
+#         solely by the user's own Tailscale devices, governed by Tailscale
+#         ACLs, with ZERO public-internet exposure. Accessing devices need the
+#         Tailscale client installed. The connector terminates HTTPS itself
+#         with the node's <node>.<tailnet>.ts.net certificate, so the tailnet
+#         must have MagicDNS + HTTPS certificates enabled.
+# Fully (re)configurable at runtime from the control panel — this value is only
+# the deploy-time default layer.
+access:
+  mode: "funnel"
 
 # CHAT-t5d1u.6 — RollingUpdate note:
 # The connector keeps tunnel state in-memory and the tsnet node identity on

@@ -1,5 +1,12 @@
 // moses-tunnel — a Moses-deployed connector app that exposes a desktop Moses
-// install to the public internet via a Tailscale Funnel reverse tunnel.
+// install for remote access through an embedded Tailscale node.
+//
+// The connector supports TWO access modes (orthogonal to the exposure scope):
+//   - "funnel" (default — unchanged): Tailscale Funnel — reachable from the
+//     PUBLIC internet on a stable https://<node>.<tailnet>.ts.net URL.
+//   - "tailnet" (private): listens on the TAILNET ONLY — reachable solely by
+//     the user's own Tailscale devices, governed by Tailscale ACLs, zero
+//     public-internet exposure.
 //
 // ONE BINARY, THREE JOBS (CHAT-t5d1u.6):
 //
@@ -8,11 +15,12 @@
 //	    fullstack-unified template pattern, unchanged: MOSES_BASE_PATH
 //	    routing, withMosesHeaders / withEmbeddingHeaders middleware, the
 //	    BLF-J index template, the internal/config tenant contract.
-//	(b) Tunnel client        — a Tailscale Funnel node embedded via
+//	(b) Tunnel client        — a Tailscale node embedded via
 //	    tailscale.com/tsnet (package internal/tunnel). Joins a tailnet with
 //	    TS_AUTHKEY, persists node state under TS_STATE_DIR (a mounted
-//	    volume → stable public hostname), enables Funnel.
-//	(c) Reverse proxy        — inbound Funnel traffic is reverse-proxied to
+//	    volume → stable hostname), and opens either a Funnel listener
+//	    (funnel mode) or a tailnet-only TLS listener (tailnet mode).
+//	(c) Reverse proxy        — inbound traffic is reverse-proxied to
 //	    MOSES_EDGE_URL (the in-cluster Gateway / ingress controller). The
 //	    inbound Host header is preserved untouched so the platform's CSRF
 //	    Origin==Host check holds; WebSockets (/api/v1/ai/ws) carry through.
@@ -20,7 +28,7 @@
 // The control server (a) and the reverse proxy (c) are TWO separate HTTP
 // servers on TWO separate listeners: the control server on :PORT (the
 // Kubernetes Service / Moses app proxy), the reverse proxy on the tsnet
-// Funnel listener (:443, public internet). They never share a mux.
+// listener (:443 — public via Funnel, or tailnet-only). They never share a mux.
 package main
 
 import (
@@ -554,6 +562,7 @@ type tunnelConfigRequest struct {
 	Hostname      *string `json:"hostname,omitempty"`
 	ExposureScope *string `json:"exposureScope,omitempty"`
 	AppPathPrefix *string `json:"appPathPrefix,omitempty"`
+	AccessMode    *string `json:"accessMode,omitempty"`
 }
 
 // runtimeConfigView builds the secret-free runtime-config view from the
@@ -659,6 +668,18 @@ func handleTunnelConfigSave(w http.ResponseWriter, r *http.Request) {
 		v := tunnel.NormalizeAppPathPrefix(*req.AppPathPrefix)
 		req.AppPathPrefix = &v
 	}
+	// AccessMode: normalise to a known mode. An unrecognised value is a 400
+	// rather than a silent coercion — a typo in the access mode must not
+	// quietly fall back to public-Funnel exposure when the user meant tailnet.
+	if req.AccessMode != nil {
+		v := strings.ToLower(strings.TrimSpace(*req.AccessMode))
+		if v != tunnel.AccessFunnel && v != tunnel.AccessTailnet {
+			writeTunnelError(w, http.StatusBadRequest,
+				`accessMode must be "funnel" or "tailnet"`)
+			return
+		}
+		req.AccessMode = &v
+	}
 
 	if tunnelManager == nil {
 		writeServerError(w, "tunnel manager not initialised")
@@ -683,6 +704,7 @@ func handleTunnelConfigSave(w http.ResponseWriter, r *http.Request) {
 		Hostname:      req.Hostname,
 		ExposureScope: req.ExposureScope,
 		AppPathPrefix: req.AppPathPrefix,
+		AccessMode:    req.AccessMode,
 	}
 	merged, err := tunnel.SaveRuntimeConfig(stateDir, patch)
 	if err != nil {

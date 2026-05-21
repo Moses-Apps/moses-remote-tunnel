@@ -24,11 +24,14 @@
     toggleText: document.getElementById('toggle-text'),
     btnToggle: document.getElementById('btn-toggle'),
     actionError: document.getElementById('action-error'),
-    // Public URL.
+    // Connector URL.
     urlCard: document.getElementById('url-card'),
+    urlCardTitle: document.getElementById('url-card-title'),
+    urlReach: document.getElementById('url-reach'),
     urlLink: document.getElementById('url-link'),
     btnCopy: document.getElementById('btn-copy'),
     qr: document.getElementById('qr'),
+    qrCaption: document.getElementById('qr-caption'),
     // Step 1 — interactive auth.
     step1Mark: document.getElementById('step-1-mark'),
     step1Status: document.getElementById('step-1-status'),
@@ -37,8 +40,12 @@
     advAuthToggle: document.getElementById('adv-auth-toggle'),
     advAuth: document.getElementById('adv-auth'),
     cfgAuthKey: document.getElementById('cfg-authkey'),
-    // Step 2 — Funnel ACL.
+    // Step 2 — access mode + the mode-conditional sub-step.
     step2Mark: document.getElementById('step-2-mark'),
+    accessFunnel: document.getElementById('access-funnel'),
+    accessTailnet: document.getElementById('access-tailnet'),
+    accessBlockFunnel: document.getElementById('access-block-funnel'),
+    accessBlockTailnet: document.getElementById('access-block-tailnet'),
     funnelConfirm: document.getElementById('funnel-confirm'),
     // Step 3 — scope.
     step3Mark: document.getElementById('step-3-mark'),
@@ -66,6 +73,7 @@
     edgeURL: '',
     scope: 'platform',
     appPathPrefix: '',
+    accessMode: 'funnel',  // 'funnel' (public) | 'tailnet' (private)
     running: false,
     enabled: false,
     authenticated: false,  // step 1 done — node authorized
@@ -134,9 +142,17 @@
       el.btnConnectTS.textContent = step1Done ? 'Connected' : 'Connect to Tailscale';
     }
 
-    // Step 2 — Funnel enabled in the ACL (user-confirmed, client-side).
-    setStepState(el.step2Mark, funnelConfirmed ? 'done' : 'pending');
+    // Step 2 — access mode + its mode-conditional sub-step.
+    //   funnel  → done once the user confirms the Funnel ACL (client-side bit).
+    //   tailnet → done immediately: there is no public/manual step, ACL
+    //             tightening is optional, so picking the mode completes step 2.
+    var step2Done = state.accessMode === 'tailnet' || funnelConfirmed;
+    setStepState(el.step2Mark, step2Done ? 'done' : 'pending');
     if (el.funnelConfirm) el.funnelConfirm.checked = funnelConfirmed;
+    if (el.accessFunnel) el.accessFunnel.checked = state.accessMode !== 'tailnet';
+    if (el.accessTailnet) el.accessTailnet.checked = state.accessMode === 'tailnet';
+    if (el.accessBlockFunnel) el.accessBlockFunnel.hidden = state.accessMode === 'tailnet';
+    if (el.accessBlockTailnet) el.accessBlockTailnet.hidden = state.accessMode !== 'tailnet';
 
     // Step 3 — a scope choice is always made (platform is the default), so
     // it is "done" once a valid choice is in place: platform always, app
@@ -149,7 +165,7 @@
     setStepState(el.step4Mark, state.edgeURLConfigured ? 'done' : 'active');
 
     // The Enable button is gated on every prerequisite.
-    var ready = step1Done && funnelConfirmed && step3Done && state.edgeURLConfigured;
+    var ready = step1Done && step2Done && step3Done && state.edgeURLConfigured;
     var hint = document.getElementById('final-hint');
     if (hint) {
       hint.textContent = ready
@@ -169,6 +185,7 @@
     state.edgeURL = cfg.edgeURL || '';
     state.scope = cfg.exposureScope === 'app' ? 'app' : 'platform';
     state.appPathPrefix = cfg.appPathPrefix || '';
+    state.accessMode = cfg.accessMode === 'tailnet' ? 'tailnet' : 'funnel';
     state.configured = (state.authKeyConfigured || state.authenticated) && state.edgeURLConfigured;
 
     // Scope radios + app-path field.
@@ -220,11 +237,19 @@
       el.btnToggle.disabled = false;
       el.btnToggle.textContent = 'Disable';
       el.btnToggle.classList.add('danger');
-      var scopeNote = state.running
-        ? (tunnel.exposureScope === 'app'
-            ? 'Remote access is on — exposing only ' + (tunnel.appPathPrefix || 'one app')
-            : 'Remote access is on — the whole platform is exposed')
-        : 'Remote access is starting…';
+      var scopeNote;
+      if (state.running) {
+        // WHERE it is reachable (access mode) + HOW MUCH (exposure scope).
+        var reach = tunnel.accessMode === 'tailnet'
+          ? 'on your Tailscale network only — never public'
+          : 'on the public internet';
+        var what = tunnel.exposureScope === 'app'
+          ? 'exposing only ' + (tunnel.appPathPrefix || 'one app')
+          : 'the whole platform is exposed';
+        scopeNote = 'Remote access is on (' + reach + ') — ' + what;
+      } else {
+        scopeNote = 'Remote access is starting…';
+      }
       el.toggleText.textContent = scopeNote;
     } else {
       el.btnToggle.textContent = 'Enable';
@@ -232,9 +257,26 @@
       el.toggleText.textContent = 'Remote access is off';
     }
 
-    // Public URL + QR.
+    // Connector URL + QR — the heading + exposure note reflect the mode.
     if (state.running && tunnel.publicURL) {
       el.urlCard.hidden = false;
+      var isTailnet = tunnel.accessMode === 'tailnet';
+      if (el.urlCardTitle) {
+        el.urlCardTitle.textContent = isTailnet
+          ? 'Your private Tailscale URL'
+          : 'Your public URL';
+      }
+      if (el.urlReach) {
+        el.urlReach.textContent = isTailnet
+          ? 'Reachable only from your Tailscale network — never public. Open it on a device signed in to this tailnet.'
+          : 'Reachable from the public internet — anyone with this link can reach Moses.';
+        el.urlReach.className = 'url-reach' + (isTailnet ? ' private' : ' public');
+      }
+      if (el.qrCaption) {
+        el.qrCaption.textContent = isTailnet
+          ? 'Scan on a phone that has Tailscale'
+          : 'Scan to open on a phone';
+      }
       el.urlLink.textContent = tunnel.publicURL;
       el.urlLink.href = tunnel.publicURL;
       if (tunnel.publicURL !== lastURL) {
@@ -333,6 +375,7 @@
     var authKey = el.cfgAuthKey ? el.cfgAuthKey.value : '';
     if (authKey) body.tsAuthKey = authKey;
 
+    body.accessMode = (el.accessTailnet && el.accessTailnet.checked) ? 'tailnet' : 'funnel';
     body.exposureScope = (el.scopeApp && el.scopeApp.checked) ? 'app' : 'platform';
     if (body.exposureScope === 'app') {
       body.appPathPrefix = el.cfgAppPath ? el.cfgAppPath.value.trim() : '';
@@ -467,6 +510,15 @@
   }
   if (el.scopePlatform) el.scopePlatform.addEventListener('change', onScopeChange);
   if (el.scopeApp) el.scopeApp.addEventListener('change', onScopeChange);
+
+  // Access-mode radios (step 2): swap the mode-conditional sub-step and
+  // re-gate — tailnet mode needs no Funnel-ACL confirmation.
+  function onAccessChange() {
+    state.accessMode = (el.accessTailnet && el.accessTailnet.checked) ? 'tailnet' : 'funnel';
+    renderSteps();
+  }
+  if (el.accessFunnel) el.accessFunnel.addEventListener('change', onAccessChange);
+  if (el.accessTailnet) el.accessTailnet.addEventListener('change', onAccessChange);
   if (el.cfgAppPath) {
     el.cfgAppPath.addEventListener('input', function () {
       state.appPathPrefix = el.cfgAppPath.value.trim();

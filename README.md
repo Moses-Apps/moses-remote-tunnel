@@ -1,6 +1,13 @@
 # Moses Tunnel
 
-A Moses-deployed **connector app** that exposes a desktop Moses install to the public internet through a [Tailscale Funnel](https://tailscale.com/kb/1223/funnel) reverse tunnel — so you can reach your workspaces, apps, and dashboard from anywhere on a stable `https://<node>.<tailnet>.ts.net` URL.
+A Moses-deployed **connector app** that gives a desktop Moses install remote access through an embedded [Tailscale](https://tailscale.com/) node — so you can reach your workspaces, apps, and dashboard from elsewhere on a stable `https://<node>.<tailnet>.ts.net` URL.
+
+It supports **two access modes**:
+
+- **`funnel`** (default — public) — [Tailscale Funnel](https://tailscale.com/kb/1223/funnel): the connector is reachable from the **public internet**. Anyone with the URL can reach it; you opt in by adding the `funnel` node-attribute to your Tailscale ACL.
+- **`tailnet`** (private — NEW) — the connector listens on the **tailnet only**: reachable solely by your own Tailscale devices, governed by Tailscale ACLs (a real firewall), with **zero public-internet exposure**. Devices that need access must have the Tailscale client installed — that is the accepted, intended tradeoff.
+
+The access mode is **orthogonal** to the exposure scope (below): all four combinations are valid.
 
 Built on the `fullstack-unified` Moses app template: one Go binary, plain HTML/CSS/JS frontend embedded via `//go:embed`, no build step, no separate frontend container.
 
@@ -9,29 +16,36 @@ Built on the `fullstack-unified` Moses app template: one Go binary, plain HTML/C
 The single Go binary does **three jobs in one process**:
 
 1. **HTTP control server** — the control-panel UI + `/health` + `/api/openapi.json` + the `/api/v1/*` control endpoints. This is the standard Moses app pattern: `MOSES_BASE_PATH` sub-path routing, the `withMosesHeaders` / `withEmbeddingHeaders` middleware, the BLF-J browser-logger meta tag, the `internal/config` tenant contract.
-2. **Tunnel client** — a Tailscale node embedded via the [`tsnet`](https://pkg.go.dev/tailscale.com/tsnet) library. It joins a tailnet with an auth key, enables Funnel, and gets a **stable** public `https` hostname.
-3. **Reverse proxy** — inbound traffic arriving over the Funnel is reverse-proxied (`net/http/httputil`) to the in-cluster Moses edge.
+2. **Tunnel client** — a Tailscale node embedded via the [`tsnet`](https://pkg.go.dev/tailscale.com/tsnet) library. It joins a tailnet with an auth key (or an interactive login) and opens a listener: `ListenFunnel(":443")` for `funnel` mode (public, Tailscale terminates TLS upstream) or `ListenTLS(":443")` for `tailnet` mode (tailnet-only, HTTPS terminated in-process with the node's `<node>.<tailnet>.ts.net` certificate so Moses's `Secure` / `SameSite=None` cookies hold).
+3. **Reverse proxy** — inbound traffic arriving over the listener is reverse-proxied (`net/http/httputil`) to the in-cluster Moses edge. The proxy is identical in both access modes; only the listener differs.
 
 ```
-  public internet                    Kubernetes cluster
-        │                                    │
-        ▼                                    │
-  Tailscale Funnel  ──►  moses-tunnel pod  ──►  Moses edge (Gateway / ingress)
-  https://<node>.        ├─ tsnet node          MOSES_EDGE_URL
-  <tailnet>.ts.net       ├─ reverse proxy  ──►  /apps, /api, login, …
-                         └─ control panel :8080 (Moses app proxy)
+  funnel mode (public)                          tailnet mode (private)
+
+  public internet                               your Tailscale devices
+        │                                              │
+        ▼                                              ▼
+  Tailscale Funnel  ──►  moses-tunnel pod  ◄──  tailnet (WireGuard mesh)
+  https://<node>.        ├─ tsnet node            governed by Tailscale ACLs
+  <tailnet>.ts.net       ├─ reverse proxy  ──►  Moses edge (Gateway / ingress)
+                         └─ control panel :8080   MOSES_EDGE_URL → /apps, /api, …
 ```
 
-## ⚠️ Security warning
+## ⚠️ Security: two independent axes
 
-The tunnel's **exposure scope** governs how much it makes public:
+**Access mode** — *where* the connector is reachable:
 
-- **`platform`** (default) — **the ENTIRE Moses platform**: every workspace, every deployed app, every admin page. Anyone who reaches the public URL hits your Moses login screen.
+- **`funnel`** (default) — the **public internet**. Convenient (the visiting device needs nothing) but anyone with the URL reaches your connector.
+- **`tailnet`** — your **Tailscale network only**. Never on the public internet; Tailscale ACLs decide which of your tailnet members can reach it. The visiting device must have Tailscale installed.
+
+**Exposure scope** — *how much* of Moses is reachable (applies in both access modes):
+
+- **`platform`** (default) — **the ENTIRE Moses platform**: every workspace, every deployed app, every admin page. Anyone who reaches the URL hits your Moses login screen.
 - **`app`** — **one designated deployed app only** (`/apps/<tenant>/<slug>/`), plus the minimal Moses platform-API subset a deployed app needs (`/api/v1/apps/...`, `/api/v1/browser-logs`). Every other path is answered with `404` *at the connector* — the login UI, `/auth`, admin APIs, and other apps never reach the edge.
 
-`app` scope works cleanly for a **public-access, self-contained app**. An app that requires the Moses login (a `tenant`/`restricted`-access app) still needs the platform login UI, which is *not* exposed in `app` scope, so it may not fully work over the tunnel — use `platform` scope for those, or set the app to public access first.
+`app` scope works cleanly for a **self-contained app**. An app that requires the Moses login (a `tenant`/`restricted`-access app) still needs the platform login UI, which is *not* exposed in `app` scope, so it may not fully work — use `platform` scope for those, or set the app to public access first.
 
-Either way traffic still flows **through the Moses edge**: the gateway ForwardAuth and per-app access checks stay enforced. Scoping narrows what is reachable; it never bypasses platform auth. The tunnel does **not** auto-enable on a fresh deploy — it is opt-in.
+Either way traffic still flows **through the Moses edge**: the gateway ForwardAuth and per-app access checks stay enforced. Neither axis bypasses platform auth — `tailnet` mode and `app` scope each narrow what is reachable. The connector does **not** auto-enable on a fresh deploy — it is opt-in.
 
 Set up your **AI-provider OAuth** (Claude, Codex, Gemini, …) from the **local install**, not over the tunnel — provider login flows expect a loopback redirect.
 
@@ -40,15 +54,23 @@ Set up your **AI-provider OAuth** (Claude, Codex, Gemini, …) from the **local 
 The control panel walks you through four numbered steps and automates everything it can:
 
 1. **Connect to Tailscale** — *interactive* login. Click the button; the connector starts a Tailscale node, surfaces a `https://login.tailscale.com/...` URL, and you authorize the node in your Tailscale account in a browser. No auth key to generate or paste. tsnet persists the node creds on the connector's volume, so you do this once. (An auth-key field stays available under *Advanced* as a fallback.)
-2. **Turn on Funnel in your Tailscale admin** — the one irreducible manual step. Funnel is off by default; you add the `funnel` node-attribute to your [Tailscale ACL](https://tailscale.com/kb/1223/funnel). The panel gives exact instructions and links.
+2. **Choose how to reach Moses** — pick the **access mode**, then a mode-conditional sub-step:
+   - **`funnel`** (public) — the panel shows the one irreducible manual step: turn on Funnel by adding the `funnel` node-attribute to your [Tailscale ACL](https://tailscale.com/kb/1223/funnel) (a copy-paste `nodeAttrs` snippet is provided), then tick the confirmation box.
+   - **`tailnet`** (private) — there is **no public step**. The panel explains that each device needing access must have the Tailscale client installed and be on the same tailnet, and (optionally) how to restrict which tailnet members reach the connector via a Tailscale ACL grant.
 3. **Choose what to expose** — whole platform or one app (the exposure scope above).
 4. **Review and enable** — the in-cluster **edge URL is auto-detected** (the panel probes the well-known gateway/ingress service DNS; an *Advanced* manual override is offered if detection fails). The hostname auto-defaults. Then enable.
+
+The connector-URL card and the on-state banner reflect the active mode: `funnel` reads "reachable from the public internet"; `tailnet` reads "reachable only from your Tailscale network — never public".
 
 ## Key design choices
 
 ### tsnet, not the `tailscale` CLI
 
-`tsnet.Server` exposes `ListenFunnel` directly, which is exactly what this connector needs: embed a node, enable Funnel, get a `net.Listener` for public traffic. There is therefore **no reason to shell out** to `tailscaled` + `tailscale funnel` — tsnet genuinely does Funnel, and a one-process design is simpler and has no daemon to supervise. The CLI fallback is documented here only as a contingency: if a future `tsnet` release drops `ListenFunnel`, install `tailscale` in the `Dockerfile` and run `tailscaled` + `tailscale funnel` as a sidecar. **It is not used today.**
+`tsnet.Server` exposes both listeners this connector needs directly: `ListenFunnel` (public-internet exposure) and `ListenTLS` (tailnet-only, HTTPS terminated in-process with the node's own certificate). There is therefore **no reason to shell out** to `tailscaled` — tsnet genuinely does both access modes, and a one-process design is simpler and has no daemon to supervise. The CLI fallback is documented here only as a contingency: if a future `tsnet` release drops these APIs, install `tailscale` in the `Dockerfile` and run `tailscaled` as a sidecar. **It is not used today.**
+
+### `tailnet` mode terminates HTTPS itself
+
+In `funnel` mode Tailscale terminates TLS upstream and the in-process listener yields plain HTTP. In `tailnet` mode there is no upstream terminator, so the connector terminates HTTPS itself: `tsnet.Server.ListenTLS` wraps the tailnet listener in a `tls.Config` whose `GetCertificate` serves the node's real `<node>.<tailnet>.ts.net` Let's Encrypt certificate (via `LocalClient().GetCertificate`). This is what lets Moses's `Secure` / `SameSite=None` cookies work for tailnet members — a plain-HTTP listener would break them. `ListenTLS` requires MagicDNS + HTTPS certs enabled in the tailnet and returns a clear error otherwise, which the panel surfaces.
 
 ### Stable public hostname → persistent volume
 
@@ -56,7 +78,7 @@ The tsnet node identity is stored in a state directory (`TS_STATE_DIR`, default 
 
 ### Host header is preserved
 
-The reverse proxy **does not rewrite the inbound `Host` header**. The Moses platform's CSRF defence checks `Origin == Host`; a browser reaching the connector over the Funnel sends the public `ts.net` hostname in both. Rewriting `Host` to the in-cluster service name would make every mutating request fail the CSRF check. The proxy's `Director` therefore sets only the outbound URL scheme/host for routing and leaves `req.Host` untouched. WebSockets (`/api/v1/ai/ws`) carry through because `httputil.ReverseProxy` transparently handles `Connection: Upgrade`.
+The reverse proxy **does not rewrite the inbound `Host` header**. The Moses platform's CSRF defence checks `Origin == Host`; a browser reaching the connector (over Funnel or over the tailnet) sends the `<node>.<tailnet>.ts.net` hostname in both. Rewriting `Host` to the in-cluster service name would make every mutating request fail the CSRF check. The proxy's `Director` therefore sets only the outbound URL scheme/host for routing and leaves `req.Host` untouched. WebSockets (`/api/v1/ai/ws`) carry through because `httputil.ReverseProxy` transparently handles `Connection: Upgrade`. The proxy is identical in both access modes — only the listener differs.
 
 ### The auth key is a secret
 
@@ -68,12 +90,12 @@ The connector resolves its config from **two layers**:
 
 | Layer | Source | Role |
 |---|---|---|
-| env | `TS_AUTHKEY` / `MOSES_EDGE_URL` / `TS_HOSTNAME` / `MOSES_TUNNEL_SCOPE` / `MOSES_TUNNEL_APP_PATH` | Deploy-time default, wired once via Helm. |
-| file | `runtime-config.json` inside `TS_STATE_DIR` | Runtime user config, written by the control panel. **Overrides** env field-by-field. Carries `tsAuthKey` / `edgeURL` / `hostname` / `enabled` / `exposureScope` / `appPathPrefix`. |
+| env | `TS_AUTHKEY` / `MOSES_EDGE_URL` / `TS_HOSTNAME` / `MOSES_TUNNEL_SCOPE` / `MOSES_TUNNEL_APP_PATH` / `MOSES_TUNNEL_ACCESS_MODE` | Deploy-time default, wired once via Helm. |
+| file | `runtime-config.json` inside `TS_STATE_DIR` | Runtime user config, written by the control panel. **Overrides** env field-by-field. Carries `tsAuthKey` / `edgeURL` / `hostname` / `enabled` / `exposureScope` / `appPathPrefix` / `accessMode`. |
 
 This means a **deployed** connector can be (re)configured straight from its control panel — no `helm upgrade`. The persisted file lives on the same PVC as the tsnet node keys (the connector's own `ReadWriteOnce` volume), is written **mode 0600**, and holds the auth key as a secret that is never logged or echoed. Saving **merges**: a `POST /api/v1/tunnel/config` only updates the fields it carries, so a blank auth-key field keeps the current key.
 
-The file also records the last **enable intent** (`enabled: true/false`). On boot the connector resumes the Funnel when `MOSES_TUNNEL_AUTOSTART` is set **or** the persisted file records `enabled: true` — a human who turned remote access on once gets it back after a pod restart. A fresh deploy with no persisted file still exposes nothing until someone opts in.
+The file also records the last **enable intent** (`enabled: true/false`). On boot the connector resumes remote access — in whichever access mode was persisted — when `MOSES_TUNNEL_AUTOSTART` is set **or** the persisted file records `enabled: true`. A human who turned remote access on once gets it back after a pod restart. A fresh deploy with no persisted file still exposes nothing until someone opts in.
 
 ## Layout
 
@@ -82,7 +104,7 @@ moses-tunnel/
 ├── moses-app.config.json     # appType: hybrid, 1 docker image
 ├── helm/                     # agent-deployed-app chart
 │   ├── Chart.yaml
-│   ├── values.yaml           # tailscale.*, edge.url
+│   ├── values.yaml           # tailscale.*, edge.url, exposure.*, access.mode
 │   └── templates/
 │       ├── deployment.yaml   # tunnel env + PVC mount + Recreate strategy
 │       ├── service.yaml
@@ -121,13 +143,13 @@ All registered under `MOSES_BASE_PATH` (collapses to the bare path for standalon
 
 | Method | Path | Description |
 |---|---|---|
-| `GET`  | `/api/v1/status` | Connector uptime + a secret-free tunnel snapshot `{ enabled, running, publicURL, provider, tailnet }` + the secret-free runtime-config view. |
-| `GET`  | `/api/v1/tunnel/config` | Secret-free runtime-config view: `{ authKeyConfigured, edgeURLConfigured, edgeURL, hostname, exposureScope, appPathPrefix }`. Never the auth key. |
-| `POST` | `/api/v1/tunnel/config` | Persist runtime config — JSON `{ tsAuthKey?, edgeURL?, hostname?, exposureScope?, appPathPrefix? }`, merged. Reconfigures the connector with no redeploy. `app` scope requires an `/apps/...` `appPathPrefix`. |
+| `GET`  | `/api/v1/status` | Connector uptime + a secret-free tunnel snapshot `{ enabled, running, publicURL, provider, tailnet, exposureScope, appPathPrefix, accessMode }` + the secret-free runtime-config view. |
+| `GET`  | `/api/v1/tunnel/config` | Secret-free runtime-config view: `{ authKeyConfigured, edgeURLConfigured, edgeURL, hostname, exposureScope, appPathPrefix, accessMode }`. Never the auth key. |
+| `POST` | `/api/v1/tunnel/config` | Persist runtime config — JSON `{ tsAuthKey?, edgeURL?, hostname?, exposureScope?, appPathPrefix?, accessMode? }`, merged. Reconfigures the connector with no redeploy. `app` scope requires an `/apps/...` `appPathPrefix`; `accessMode` must be `funnel` or `tailnet`. |
 | `GET`  | `/api/v1/tunnel/edge-detect` | Auto-detect the in-cluster Moses edge URL — `{ detected, source, edgeURL, label }`. |
 | `POST` | `/api/v1/tunnel/auth/start` | Begin interactive Tailscale login; returns the login URL. |
 | `GET`  | `/api/v1/tunnel/auth/status` | Poll the interactive-login state — `{ inProgress, authURL, backendState, authenticated }`. |
-| `POST` | `/api/v1/tunnel/enable` | Start the Funnel listener + reverse proxy. Idempotent. Persists `enabled: true`. |
+| `POST` | `/api/v1/tunnel/enable` | Start the tsnet listener (Funnel or tailnet-only, per `accessMode`) + reverse proxy. Idempotent. Persists `enabled: true`. |
 | `POST` | `/api/v1/tunnel/disable` | Stop them. Persists `enabled: false`. Idempotent. |
 | `GET`  | `/health` | Kubernetes / kubelet probe. |
 | `GET`  | `/api/openapi.json` | OpenAPI spec (platform discovery hook). |
@@ -144,7 +166,8 @@ All of `TS_AUTHKEY` / `MOSES_EDGE_URL` / `TS_HOSTNAME` are the **deploy-time fal
 | `MOSES_EDGE_URL` | Absolute URL of the in-cluster Moses edge (Gateway / ingress controller — the service that owns the `/apps` route). Overridable at runtime. When empty the connector **auto-detects** it (probes well-known gateway/ingress DNS). Required (from either layer or the probe) to enable the tunnel. |
 | `MOSES_TUNNEL_SCOPE` | Deploy-time default exposure scope: `platform` (default) or `app`. Overridable at runtime. |
 | `MOSES_TUNNEL_APP_PATH` | Deploy-time default `/apps/<tenant>/<slug>/` prefix for `app` scope. Overridable at runtime. |
-| `MOSES_TUNNEL_AUTOSTART` | When truthy *and* the tunnel is configured, the connector brings the Funnel up on boot. The connector ALSO resumes on boot when the persisted config records `enabled: true`. Default `false`. |
+| `MOSES_TUNNEL_ACCESS_MODE` | Deploy-time default access mode: `funnel` (default — public, Tailscale Funnel) or `tailnet` (private — tailnet-only). Overridable at runtime. |
+| `MOSES_TUNNEL_AUTOSTART` | When truthy *and* the tunnel is configured, the connector brings remote access up on boot (in the configured access mode). The connector ALSO resumes on boot when the persisted config records `enabled: true`. Default `false`. |
 | `MOSES_BASE_PATH` | Sub-path prefix; mounts every route under it. |
 | `MOSES_TENANT_ID` | Required on a deployed pod (CHAT-pxeo.12). Deploy-pinned self-identity. |
 | `MOSES_STRICT_TENANT_CHECK` | Default `true`. A mismatched `X-Moses-Tenant-ID` → 403 on mutating + diagnostic endpoints. |
@@ -154,9 +177,9 @@ All of `TS_AUTHKEY` / `MOSES_EDGE_URL` / `TS_HOSTNAME` are the **deploy-time fal
 
 ## Prerequisites
 
-1. A **Tailscale account** with a tailnet, and HTTPS + Funnel enabled in the Tailscale admin console.
-2. A **Tailscale auth key** (reusable, ideally tagged) stored in a Kubernetes Secret.
-3. The in-cluster **Moses edge** URL — the Gateway / ingress-controller service, *not* `moses-frontend` (which has no `/apps` route).
+1. A **Tailscale account** with a tailnet, and **MagicDNS + HTTPS certificates** enabled in the Tailscale admin console (DNS page). `funnel` mode additionally needs **Funnel** enabled (the `funnel` node-attribute in the ACL); `tailnet` mode does not.
+2. Either an interactive Tailscale login (the default — no key) or a **Tailscale auth key** (reusable, ideally tagged) stored in a Kubernetes Secret.
+3. The in-cluster **Moses edge** URL — the Gateway / ingress-controller service, *not* `moses-frontend` (which has no `/apps` route). Auto-detected by the panel.
 
 ## Running locally (without Moses)
 

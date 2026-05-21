@@ -3,7 +3,7 @@
   "info": {
     "title": "Moses Tunnel Connector API",
     "version": "1.0.0",
-    "description": "Control API for the Moses Tunnel connector. The connector exposes a desktop Moses install to the public internet via a Tailscale Funnel reverse tunnel. These endpoints inspect and toggle the tunnel; the Tailscale auth key is never returned by any of them."
+    "description": "Control API for the Moses Tunnel connector. The connector provides remote access to a desktop Moses install through an embedded Tailscale node, in one of two access modes: \"funnel\" (public — Tailscale Funnel, reachable from the public internet) or \"tailnet\" (private — reachable only from the user's own Tailscale network). These endpoints inspect and toggle the connector; the Tailscale auth key is never returned by any of them."
   },
   "paths": {
     "/health": {
@@ -32,7 +32,7 @@
       "get": {
         "operationId": "getStatus",
         "summary": "Connector and tunnel status",
-        "description": "Returns the connector's uptime and a secret-free snapshot of the tunnel: enabled, running, publicURL, provider and tailnet. The Tailscale auth key is NEVER included.",
+        "description": "Returns the connector's uptime and a secret-free snapshot of the tunnel: enabled, running, publicURL, provider, tailnet, exposureScope and accessMode. The Tailscale auth key is NEVER included.",
         "responses": {
           "200": {
             "description": "Status response",
@@ -306,8 +306,8 @@
     "/api/v1/tunnel/enable": {
       "post": {
         "operationId": "enableTunnel",
-        "summary": "Enable the public tunnel",
-        "description": "Starts the Tailscale Funnel listener and the reverse proxy to the in-cluster Moses edge. Idempotent. The exposure scope is governed by the runtime config: with exposureScope \"platform\" (default) the ENTIRE Moses platform is exposed; with \"app\" only the one designated deployed app (plus the minimal platform-API subset it needs) is reachable.",
+        "summary": "Enable remote access",
+        "description": "Starts the connector's tsnet listener and the reverse proxy to the in-cluster Moses edge. Idempotent. The accessMode runtime-config field governs WHERE it is reachable: \"funnel\" (default) opens a Tailscale Funnel listener on the public internet; \"tailnet\" opens a tailnet-only TLS listener reachable solely from the user's own Tailscale network. The exposureScope field independently governs HOW MUCH is reachable: \"platform\" (default) exposes the ENTIRE Moses platform; \"app\" exposes only the one designated deployed app (plus the minimal platform-API subset it needs).",
         "responses": {
           "200": {
             "description": "Tunnel enabled (or already running)",
@@ -352,8 +352,8 @@
     "/api/v1/tunnel/disable": {
       "post": {
         "operationId": "disableTunnel",
-        "summary": "Disable the public tunnel",
-        "description": "Stops the Tailscale Funnel listener and the reverse proxy. Idempotent. State is in-memory only.",
+        "summary": "Disable remote access",
+        "description": "Stops the connector's tsnet listener (Funnel or tailnet-only) and the reverse proxy. Idempotent. State is in-memory only.",
         "responses": {
           "200": {
             "description": "Tunnel disabled (or already stopped)",
@@ -416,7 +416,7 @@
           },
           "provider": {
             "type": "string",
-            "description": "Tunnel backend identifier (tailscale-funnel)."
+            "description": "Tunnel backend identifier (tailscale). The access mode — funnel vs tailnet — is reported separately in accessMode."
           },
           "tailnet": {
             "type": "string",
@@ -430,6 +430,11 @@
           "appPathPrefix": {
             "type": "string",
             "description": "The /apps/<tenant>/<slug>/ subtree the running tunnel forwards when exposureScope is \"app\"."
+          },
+          "accessMode": {
+            "type": "string",
+            "enum": ["funnel", "tailnet"],
+            "description": "Access mode the running connector was started with: \"funnel\" (public internet) or \"tailnet\" (the user's Tailscale network only)."
           }
         }
       },
@@ -483,6 +488,11 @@
           "appPathPrefix": {
             "type": "string",
             "description": "Resolved /apps/<tenant>/<slug>/ prefix of the app to expose under \"app\" scope (empty for \"platform\" scope)."
+          },
+          "accessMode": {
+            "type": "string",
+            "enum": ["funnel", "tailnet"],
+            "description": "Resolved access mode: \"funnel\" exposes the connector on the public internet via Tailscale Funnel; \"tailnet\" keeps it on the user's Tailscale network only."
           }
         }
       },
@@ -510,6 +520,11 @@
           "appPathPrefix": {
             "type": "string",
             "description": "The /apps/<tenant>/<slug>/ path of the app to expose under \"app\" scope. Required (and must be an /apps/ path) when exposureScope is \"app\"."
+          },
+          "accessMode": {
+            "type": "string",
+            "enum": ["funnel", "tailnet"],
+            "description": "Access mode: \"funnel\" (default) exposes the connector on the public internet via Tailscale Funnel; \"tailnet\" keeps it private — reachable only from the user's own Tailscale network. Orthogonal to exposureScope. An unrecognised value is rejected with 400."
           }
         }
       },

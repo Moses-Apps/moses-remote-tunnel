@@ -116,6 +116,11 @@ spec:
               value: {{ $.Values.exposure.scope | default "platform" | quote }}
             - name: MOSES_TUNNEL_APP_PATH
               value: {{ $.Values.exposure.appPath | default "" | quote }}
+            {{- /* Access mode: "funnel" (public, default) or "tailnet"
+                   (private — tailnet-only). Orthogonal to the exposure scope
+                   and likewise (re)configurable at runtime from the panel. */}}
+            - name: MOSES_TUNNEL_ACCESS_MODE
+              value: {{ $.Values.access.mode | default "funnel" | quote }}
             {{- end }}
           {{- if eq .name "app" }}
           volumeMounts:
