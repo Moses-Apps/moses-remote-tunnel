@@ -445,3 +445,12 @@ code {
 }
 .config-msg.ok { color: var(--success); }
 .config-msg.error { color: var(--danger); }
+
+/* CHAT-t5d1u.15 — hostname auto-proposal status under the connector URL. */
+.propose-status {
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.propose-status.ok { color: var(--success); }
+.propose-status.warn { color: var(--warn); }

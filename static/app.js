@@ -65,6 +65,23 @@
   };
 
   var lastURL = '';
+  // ── CHAT-t5d1u.15: hostname auto-proposal ──────────────────────────────
+  // Once the tunnel is running and its stable *.ts.net hostname is known, the
+  // panel proposes that hostname to the Moses platform as a PENDING
+  // remote-access allowlist entry. A tenant admin then approves it in Moses
+  // (Tenant Admin → Remote Access), which activates the route.
+  //
+  // The connector POD has no platform credentials. This call is made by the
+  // panel JS — it runs in the user's browser, same-origin with Moses (the
+  // panel is served inside a Moses iframe under /apps/<tenant>/<slug>/), so a
+  // root-relative fetch hits the platform API and carries the user's Moses
+  // session cookie. The connector can only PROPOSE; activation is admin-gated.
+  //
+  // proposedHostname remembers the last hostname we successfully proposed so a
+  // poll does not re-propose the same value every 10s; it is cleared when the
+  // hostname changes so a new hostname is re-proposed gracefully.
+  var proposedHostname = '';
+  var proposeInFlight = false;
   // Resolved connector state, refreshed on every poll.
   var state = {
     configured: false,     // auth key OR completed interactive login + edge
@@ -287,9 +304,16 @@
           console.warn('QR render failed: ' + e.message);
         }
       }
+      // CHAT-t5d1u.15: once the tunnel is up and its hostname is known,
+      // propose that hostname to Moses for admin approval.
+      maybeProposeHostname(tunnel);
     } else {
       el.urlCard.hidden = true;
       lastURL = '';
+      // Tunnel is down — clear the proposal hint and forget the proposed
+      // hostname so a fresh hostname is re-proposed when it comes back up.
+      proposedHostname = '';
+      renderProposeStatus('');
     }
 
     renderSteps();
@@ -396,6 +420,155 @@
       el.btnSave.disabled = false;
       el.btnSave.textContent = 'Save settings';
     });
+  }
+
+  // ── CHAT-t5d1u.15: propose the connector hostname to Moses ─────────────
+
+  // hostnameFromURL strips the scheme (and any path/port) from a tunnel
+  // publicURL, yielding the bare DNS hostname the platform allowlist wants,
+  // e.g. "https://node.tailnet.ts.net" -> "node.tailnet.ts.net".
+  function hostnameFromURL(url) {
+    var h = String(url || '').trim();
+    h = h.replace(/^https?:\/\//, '');
+    h = h.replace(/\/.*$/, '');
+    h = h.replace(/:.*$/, '');
+    return h.toLowerCase();
+  }
+
+  // renderProposeStatus paints the small "hostname proposed — waiting for an
+  // admin" hint under the connector URL. It is best-effort UI only.
+  function renderProposeStatus(msg, kind) {
+    var node = document.getElementById('propose-status');
+    if (!node) return;
+    if (!msg) {
+      node.hidden = true;
+      node.textContent = '';
+      return;
+    }
+    node.hidden = false;
+    node.textContent = msg;
+    node.className = 'propose-status' + (kind ? ' ' + kind : '');
+  }
+
+  // fetchPlatformCSRFToken obtains a CSRF token for the platform API.
+  //
+  // The platform applies CSRFMiddleware() to every /api/v1/* route: a
+  // cookie-authenticated POST is rejected 403 unless it echoes the platform's
+  // double-submit CSRF token in the X-CSRF-Token request header. The token
+  // lives in an httpOnly `csrf_token` cookie (unreadable from JS), but the
+  // platform's global GetCSRFTokenMiddleware also mirrors that same token in
+  // the X-CSRF-Token *response* header on every request — including the
+  // unauthenticated, CSRF-exempt root-relative GET /health. So a same-origin
+  // GET /health both (a) ensures the csrf_token cookie is set and (b) hands us
+  // the matching token value to echo. This is the exact pattern the Moses
+  // frontend itself uses to bootstrap CSRF (see frontend App.tsx).
+  //
+  // Resolves to the token string, or '' if it could not be obtained.
+  function fetchPlatformCSRFToken() {
+    return fetch('/health', { method: 'GET', credentials: 'same-origin' })
+      .then(function (r) {
+        return r.headers.get('X-CSRF-Token') || '';
+      })
+      .catch(function () {
+        return '';
+      });
+  }
+
+  // maybeProposeHostname proposes the connector's current *.ts.net hostname to
+  // the Moses platform when the tunnel is running and the hostname is known
+  // and has not already been proposed. The call is root-relative so it hits
+  // the Moses platform API (NOT the connector) and carries the user's Moses
+  // session cookie.
+  //
+  // ROUTING NOTE: every other fetch in this file uses `base + '/api/v1/...'`
+  // because those endpoints belong to the CONNECTOR (served under the app
+  // subpath). This one call is DELIBERATELY root-relative — the propose
+  // endpoint belongs to the PLATFORM, which owns the document origin.
+  //
+  // CSRF NOTE: the propose POST hits /api/v1/* which the platform guards with
+  // CSRFMiddleware(). A cookie-authenticated POST with no X-CSRF-Token header
+  // is rejected 403, so we first fetch the token via fetchPlatformCSRFToken()
+  // and echo it as the X-CSRF-Token request header (double-submit). The
+  // connector pod has NO platform credentials of its own — this works purely
+  // from the user's browser session.
+  function maybeProposeHostname(tunnel) {
+    if (!tunnel || !tunnel.running || !tunnel.publicURL) return;
+    var host = hostnameFromURL(tunnel.publicURL);
+    if (!host) return;
+    // Already proposed this exact hostname — nothing to do.
+    if (host === proposedHostname) {
+      renderProposeStatus(
+        'Hostname ' + host + ' proposed — waiting for an admin to approve it in Moses (Tenant Admin → Remote Access).',
+        'ok',
+      );
+      return;
+    }
+    if (proposeInFlight) return;
+    proposeInFlight = true;
+    renderProposeStatus('Proposing ' + host + ' to Moses…', '');
+
+    fetchPlatformCSRFToken()
+      .then(function (csrfToken) {
+        var headers = { 'Content-Type': 'application/json' };
+        // Echo the platform's CSRF token (double-submit). If the token could
+        // not be fetched we still POST: the platform answers 403, which the
+        // handler below surfaces as a retryable transient error.
+        if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+        return fetch('/api/v1/tenant/remote-access/hostnames/propose', {
+          method: 'POST',
+          headers: headers,
+          // Same-origin so the Moses session cookie rides along.
+          credentials: 'same-origin',
+          body: JSON.stringify({ hostname: host, proposedBy: 'moses-tunnel connector' }),
+        });
+      })
+      .then(function (r) {
+        if (r.ok) {
+          // 201 (new proposal) or 200 (idempotent re-propose) — both mean the
+          // hostname is now on record. Remember it so we don't re-POST.
+          proposedHostname = host;
+          renderProposeStatus(
+            'Hostname ' + host + ' proposed — waiting for an admin to approve it in Moses (Tenant Admin → Remote Access).',
+            'ok',
+          );
+          return;
+        }
+        // Read the (small JSON) error body so a CSRF 403 can be told apart
+        // from a genuine permission 403.
+        return r.text().then(function (body) {
+          var isCSRF = r.status === 403 && /csrf/i.test(body || '');
+          if (isCSRF) {
+            // CSRF token was stale or missing (e.g. the bootstrap GET failed).
+            // Transient — leave proposedHostname unset so the next poll picks
+            // up a fresh token and retries.
+            renderProposeStatus(
+              'Could not propose ' + host + ' to Moses yet (will retry).',
+              'warn',
+            );
+            return;
+          }
+          if (r.status === 401 || r.status === 403) {
+            // The signed-in Moses user cannot propose (no tenant membership /
+            // permission). Surface a hint rather than retrying forever.
+            renderProposeStatus(
+              'Could not propose ' + host + ' to Moses automatically — ask a tenant admin to add it under Remote Access.',
+              'warn',
+            );
+            // Treat as "done" so the poll does not hammer the endpoint.
+            proposedHostname = host;
+            return;
+          }
+          // Transient error — leave proposedHostname unset so the next poll
+          // retries.
+          renderProposeStatus('Could not propose ' + host + ' to Moses (will retry).', 'warn');
+        });
+      })
+      .catch(function () {
+        renderProposeStatus('Could not reach Moses to propose ' + host + ' (will retry).', 'warn');
+      })
+      .finally(function () {
+        proposeInFlight = false;
+      });
   }
 
   // ── interactive Tailscale auth (step 1) ────────────────────────────────
