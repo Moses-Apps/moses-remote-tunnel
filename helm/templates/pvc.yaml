@@ -1,0 +1,26 @@
+{{- /*
+CHAT-t5d1u.6 — PersistentVolumeClaim for the tsnet node state.
+
+The moses-tunnel connector embeds a Tailscale node (tsnet). That node's
+identity is persisted on disk; if it were lost on every pod restart the
+public https://<node>.<tailnet>.ts.net hostname would change each time.
+This PVC backs the tsnet state directory so the hostname is STABLE across
+restarts. It is ReadWriteOnce; the deployment uses a Recreate strategy so a
+rollout never has two pods contending for the volume.
+*/}}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "agent-deployed-app.fullname" . }}-tsnet-state
+  labels:
+    {{- include "agent-deployed-app.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tsnet-state
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ .Values.tailscale.state.size | default "100Mi" }}
+  {{- if .Values.tailscale.state.storageClass }}
+  storageClassName: {{ .Values.tailscale.state.storageClass | quote }}
+  {{- end }}

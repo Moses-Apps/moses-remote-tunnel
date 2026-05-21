@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Moses Tunnel — Remote Access</title>
+  <base href="./">
+  <!--
+    BLF-J: Moses browser-logger config. main.go renders these data-* values
+    from the MOSES_CHART_ID / MOSES_DEPLOYMENT_ID / MOSES_API_BASE env vars.
+    When empty the snippet's readConfig() short-circuits to a no-op.
+  -->
+  <meta name="moses-config"
+        data-chart-id="{{.ChartID}}"
+        data-deployment-id="{{.DeploymentID}}"
+        data-api-base="{{.APIBase}}">
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="favicon.svg">
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <h1>Moses Tunnel</h1>
+      <p>Expose this Moses install to the public internet via a reverse tunnel</p>
+    </header>
+
+    <main class="main" id="main">
+      <!-- WARNING: exposing the whole platform ------------------------------- -->
+      <section class="card card-warning" id="warning">
+        <h2>Before you enable</h2>
+        <p class="warn-text">
+          Enabling remote access exposes <strong>the entire Moses platform</strong>
+          &mdash; every workspace, app, and admin page &mdash; to the public
+          internet. Anyone who reaches the public URL hits your login screen.
+          Only enable this when you understand and accept that exposure.
+        </p>
+        <p class="note-text">
+          Set up your AI-provider OAuth (Claude, Codex, Gemini&hellip;) from the
+          <strong>local install</strong>, not over the tunnel &mdash; provider
+          login flows expect a loopback redirect.
+        </p>
+      </section>
+
+      <!-- Tunnel status ----------------------------------------------------- -->
+      <section class="card">
+        <h2>Tunnel Status</h2>
+        <p class="loading" id="loading">Connecting to the connector&hellip;</p>
+        <p class="error" id="error" hidden></p>
+
+        <div class="status" id="status" hidden>
+          <div class="row">
+            <span class="label">State</span>
+            <span class="badge" id="badge">unknown</span>
+          </div>
+          <div class="row">
+            <span class="label">Provider</span>
+            <span class="value mono" id="provider">&mdash;</span>
+          </div>
+          <div class="row">
+            <span class="label">Tailnet</span>
+            <span class="value mono" id="tailnet">&mdash;</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Public URL + QR --------------------------------------------------- -->
+      <section class="card" id="url-card" hidden>
+        <h2>Public URL</h2>
+        <div class="url-row">
+          <a class="url-link mono" id="url-link" target="_blank" rel="noopener noreferrer">&mdash;</a>
+          <button class="btn-copy" id="btn-copy" type="button" title="Copy public URL">Copy</button>
+        </div>
+        <div class="qr-wrap">
+          <canvas id="qr" width="200" height="200" aria-label="QR code for the public URL"></canvas>
+          <p class="qr-caption">Scan to open Moses on a phone</p>
+        </div>
+      </section>
+
+      <!-- Enable / disable toggle ------------------------------------------- -->
+      <section class="card">
+        <h2>Remote Access</h2>
+        <div class="toggle-row">
+          <span class="toggle-text" id="toggle-text">Remote access is off</span>
+          <button class="btn-toggle" id="btn-toggle" type="button" disabled>Enable</button>
+        </div>
+        <p class="action-error" id="action-error" hidden></p>
+      </section>
+    </main>
+  </div>
+
+  <!-- BLF-J: install error/console capture early so it catches app.js errors too. -->
+  <script src="moses-browser-logger.js"></script>
+  <!-- Tiny vendored QR-code generator (no build step, no CDN). -->
+  <script src="qrcode.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

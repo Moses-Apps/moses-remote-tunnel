@@ -1,0 +1,211 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Moses Tunnel Connector API",
+    "version": "1.0.0",
+    "description": "Control API for the Moses Tunnel connector. The connector exposes a desktop Moses install to the public internet via a Tailscale Funnel reverse tunnel. These endpoints inspect and toggle the tunnel; the Tailscale auth key is never returned by any of them."
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "getHealth",
+        "summary": "Health check",
+        "responses": {
+          "200": {
+            "description": "Healthy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": { "type": "string" },
+                    "service": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/status": {
+      "get": {
+        "operationId": "getStatus",
+        "summary": "Connector and tunnel status",
+        "description": "Returns the connector's uptime and a secret-free snapshot of the tunnel: enabled, running, publicURL, provider and tailnet. The Tailscale auth key is NEVER included.",
+        "responses": {
+          "200": {
+            "description": "Status response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "app": { "type": "string" },
+                    "version": { "type": "string" },
+                    "uptime": { "type": "string" },
+                    "tunnel": { "$ref": "#/components/schemas/TunnelState" },
+                    "moses": {
+                      "type": "object",
+                      "properties": {
+                        "user_id": { "type": "string" },
+                        "chart_id": { "type": "string" },
+                        "request_id": { "type": "string" }
+                      }
+                    },
+                    "env": {
+                      "type": "object",
+                      "properties": {
+                        "port": { "type": "string" },
+                        "base_url": { "type": "string" },
+                        "moses_base_path": { "type": "string" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Tenant mismatch",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tunnel/enable": {
+      "post": {
+        "operationId": "enableTunnel",
+        "summary": "Enable the public tunnel",
+        "description": "Starts the Tailscale Funnel listener and the reverse proxy to the in-cluster Moses edge. Idempotent. WARNING: enabling the tunnel exposes the ENTIRE Moses platform to the public internet.",
+        "responses": {
+          "200": {
+            "description": "Tunnel enabled (or already running)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "tunnel": { "$ref": "#/components/schemas/TunnelState" }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Tenant mismatch",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": {
+            "description": "Tunnel could not be enabled (e.g. not configured)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tunnel/disable": {
+      "post": {
+        "operationId": "disableTunnel",
+        "summary": "Disable the public tunnel",
+        "description": "Stops the Tailscale Funnel listener and the reverse proxy. Idempotent. State is in-memory only.",
+        "responses": {
+          "200": {
+            "description": "Tunnel disabled (or already stopped)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "tunnel": { "$ref": "#/components/schemas/TunnelState" }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Tenant mismatch",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": {
+            "description": "Tunnel could not be disabled",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "TunnelState": {
+        "type": "object",
+        "description": "Secret-free snapshot of the tunnel. Never carries the Tailscale auth key.",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "User intent: whether the tunnel should be up."
+          },
+          "running": {
+            "type": "boolean",
+            "description": "Actual: whether the Funnel listener is accepting traffic."
+          },
+          "publicURL": {
+            "type": "string",
+            "description": "Stable public https URL while running, e.g. https://node.tailnet.ts.net."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Tunnel backend identifier (tailscale-funnel)."
+          },
+          "tailnet": {
+            "type": "string",
+            "description": "Tailnet name the connector joined."
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": { "type": "string" },
+          "code": { "type": "string" },
+          "detail": { "type": "string" }
+        }
+      }
+    }
+  }
+}

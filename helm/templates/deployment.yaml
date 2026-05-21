@@ -1,0 +1,149 @@
+{{- range .Values.services }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agent-deployed-app.fullname" $ }}-{{ .name }}
+  labels:
+    {{- include "agent-deployed-app.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ .name }}
+spec:
+  replicas: {{ .replicas | default 1 }}
+  {{- /* CHAT-t5d1u.6: the app service mounts a ReadWriteOnce PVC for the
+         tsnet node state. Recreate (not RollingUpdate) so the old pod
+         releases the volume before the new one binds it. */}}
+  {{- if eq .name "app" }}
+  strategy:
+    type: Recreate
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "agent-deployed-app.selectorLabels" $ | nindent 6 }}
+      app.kubernetes.io/component: {{ .name }}
+  template:
+    metadata:
+      labels:
+        {{- include "agent-deployed-app.selectorLabels" $ | nindent 8 }}
+        app.kubernetes.io/component: {{ .name }}
+        moses.ai/tenant-id: {{ $.Values.moses.tenantId | quote }}
+        {{- if $.Values.moses.chartId }}
+        moses.ai/chart-id: {{ $.Values.moses.chartId | quote }}
+        {{- end }}
+        {{- if $.Values.moses.appSlug }}
+        moses.ai/app-slug: {{ $.Values.moses.appSlug | quote }}
+        {{- end }}
+        moses.ai/managed-by: moses
+    spec:
+      {{- /* CHAT-t5d1u.6: the app container runs as non-root uid 1000 (see
+             Dockerfile) and must write the tsnet state PVC. fsGroup 1000
+             makes the mounted volume group-writable for that user. */}}
+      {{- if eq .name "app" }}
+      securityContext:
+        fsGroup: 1000
+      {{- end }}
+      containers:
+        - name: {{ .name }}
+          {{- $imgSpec := dict "repository" "placeholder" "tag" "latest" "pullPolicy" "IfNotPresent" }}
+          {{- if and $.Values.images (hasKey $.Values.images .name) }}
+          {{- $imgSpec = index $.Values.images .name }}
+          {{- else if .image }}
+          {{- $imgSpec = .image }}
+          {{- end }}
+          image: "{{ $imgSpec.repository }}:{{ $imgSpec.tag }}"
+          imagePullPolicy: {{ $imgSpec.pullPolicy | default "IfNotPresent" }}
+          ports:
+            - name: http
+              containerPort: {{ .port }}
+              protocol: TCP
+          {{- if $.Values.secrets }}
+          envFrom:
+            {{- if $.Values.secrets.secretName }}
+            - secretRef:
+                name: {{ $.Values.secrets.secretName }}
+            {{- end }}
+            {{- if $.Values.secrets.configMapName }}
+            - configMapRef:
+                name: {{ $.Values.secrets.configMapName }}
+            {{- end }}
+          {{- end }}
+          env:
+            {{- /* CHAT-pbup Bug 6: derive MOSES_* env from moses.* values when
+                   globalEnv doesn't set them, so `helm install --set moses.basePath=...`
+                   produces a working container even without the platform's
+                   globalEnv overrides. globalEnv keys still win when set. */}}
+            - name: MOSES_BASE_PATH
+              value: {{ default $.Values.moses.basePath (index $.Values.globalEnv "MOSES_BASE_PATH") | quote }}
+            - name: BASE_URL
+              value: {{ default $.Values.moses.basePath (index $.Values.globalEnv "BASE_URL") | quote }}
+            - name: MOSES_EMBEDDING_FRAMING
+              value: {{ default $.Values.moses.embedding.framing (index $.Values.globalEnv "MOSES_EMBEDDING_FRAMING") | quote }}
+            - name: MOSES_EMBEDDING_ALLOWED_ANCESTORS
+              value: {{ default (join " " $.Values.moses.embedding.allowedAncestors) (index $.Values.globalEnv "MOSES_EMBEDDING_ALLOWED_ANCESTORS") | quote }}
+            - name: MOSES_EMBEDDING_REPORT_URI
+              value: {{ default $.Values.moses.embedding.reportUri (index $.Values.globalEnv "MOSES_EMBEDDING_REPORT_URI") | quote }}
+            {{- range $key, $value := $.Values.globalEnv }}
+            {{- if not (has $key (list "MOSES_BASE_PATH" "BASE_URL" "MOSES_EMBEDDING_FRAMING" "MOSES_EMBEDDING_ALLOWED_ANCESTORS" "MOSES_EMBEDDING_REPORT_URI")) }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- end }}
+            {{- range $key, $value := .env }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- /* CHAT-t5d1u.6: tunnel env. Only the app service runs the
+                   connector. TS_AUTHKEY is pulled from an existing Secret —
+                   it is NEVER an inline value. The remaining vars are
+                   non-secret wiring. */}}
+            {{- if eq .name "app" }}
+            {{- if $.Values.tailscale.authKeySecretName }}
+            - name: TS_AUTHKEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.tailscale.authKeySecretName }}
+                  key: {{ $.Values.tailscale.authKeySecretKey | default "TS_AUTHKEY" }}
+            {{- end }}
+            - name: TS_STATE_DIR
+              value: {{ $.Values.tailscale.stateDir | default "/var/lib/moses-tunnel/tsnet" | quote }}
+            - name: MOSES_EDGE_URL
+              value: {{ $.Values.edge.url | quote }}
+            - name: MOSES_TUNNEL_AUTOSTART
+              value: {{ $.Values.tailscale.autoStart | default false | quote }}
+            {{- end }}
+          {{- if eq .name "app" }}
+          volumeMounts:
+            - name: tsnet-state
+              mountPath: {{ $.Values.tailscale.stateDir | default "/var/lib/moses-tunnel/tsnet" }}
+          {{- end }}
+          {{- if .healthCheck }}
+          startupProbe:
+            httpGet:
+              path: {{ .healthCheck.path }}
+              port: http
+            failureThreshold: 30
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: {{ .healthCheck.path }}
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: {{ .healthCheck.path }}
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          {{- end }}
+          resources:
+            {{- toYaml .resources | nindent 12 }}
+      {{- /* CHAT-t5d1u.6: the tsnet state PVC, mounted into the app pod so
+             the Tailscale node identity (and public hostname) is stable
+             across restarts. */}}
+      {{- if eq .name "app" }}
+      volumes:
+        - name: tsnet-state
+          persistentVolumeClaim:
+            claimName: {{ include "agent-deployed-app.fullname" $ }}-tsnet-state
+      {{- end }}
+{{- end }}

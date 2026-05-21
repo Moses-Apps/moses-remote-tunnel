@@ -1,0 +1,8 @@
+apiVersion: v2
+name: agent-deployed-app
+description: Application deployed by Moses agent
+version: 1.0.0
+appVersion: "1.0.0"
+annotations:
+  moses.ai/template-version: "3"
+  moses.ai/scaffold-type: "single"

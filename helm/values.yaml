@@ -1,0 +1,87 @@
+moses:
+  namespace: ""
+  tenantId: ""
+  executionId: ""
+  chartId: ""
+  appSlug: ""
+  # CHAT-pbup: Moses-aware template values. See ../README.md / DEPRECATIONS.md.
+  basePath: "/"
+  embedding:
+    framing: ""           # empty -> appType default (hybrid: moses-only)
+    allowedAncestors: []
+    reportUri: ""
+
+# Image references (v2 format — used by deployment template)
+# These are overridden by Moses during deployment via --set images.{name}.repository=...
+images:
+  app:
+    repository: "moses-tunnel-app"
+    tag: "latest"
+    pullPolicy: IfNotPresent
+
+# CHAT-t5d1u.6 — Tailscale Funnel tunnel configuration.
+#
+# The connector embeds a Tailscale node (tsnet). Its node identity — and
+# therefore the stable public https://<node>.<tailnet>.ts.net hostname —
+# lives in a state directory that MUST survive pod restarts, so it is backed
+# by a small PersistentVolumeClaim (see templates/pvc.yaml). The Tailscale
+# auth key is a SECRET: it is supplied via an existing Kubernetes Secret and
+# surfaced to the pod as the TS_AUTHKEY env var. It is NEVER written to a
+# ConfigMap, values file, or log.
+tailscale:
+  # authKeySecretName — name of an existing Secret holding the auth key.
+  # Leave empty for a chart-render / dry-run; the connector starts but the
+  # tunnel stays disabled until TS_AUTHKEY is present.
+  authKeySecretName: ""
+  # authKeySecretKey — key within that Secret. Default "TS_AUTHKEY".
+  authKeySecretKey: "TS_AUTHKEY"
+  # stateDir — tsnet state directory; the PVC is mounted here.
+  stateDir: "/var/lib/moses-tunnel/tsnet"
+  # state persistent volume for the tsnet node identity.
+  state:
+    size: "100Mi"
+    storageClass: ""        # empty -> cluster default StorageClass
+  # autoStart — when true, the connector brings the Funnel up on boot if the
+  # auth key is present. Default false: exposing the platform is opt-in.
+  autoStart: false
+
+# edge — the in-cluster Moses edge the inbound tunnel traffic is proxied to.
+# This MUST be the Gateway / ingress-controller Service URL (the one that
+# owns the /apps route), NOT moses-frontend.
+edge:
+  # url — absolute URL of the Moses edge service.
+  url: ""
+
+# CHAT-t5d1u.6 — RollingUpdate note:
+# The connector keeps tunnel state in-memory and the tsnet node identity on
+# the mounted PVC. The PVC uses ReadWriteOnce and the single replica uses a
+# Recreate strategy (set on the deployment) so two pods never contend for the
+# tsnet state directory during a rollout.
+services:
+  - name: app
+    image:
+      repository: "moses-tunnel-app"
+      tag: "latest"
+      pullPolicy: IfNotPresent
+    port: 8080
+    replicas: 1
+    resources:
+      limits:
+        cpu: "200m"
+        memory: "256Mi"
+      requests:
+        cpu: "100m"
+        memory: "128Mi"
+    healthCheck:
+      enabled: true
+      path: /health
+    ingress: true
+
+globalEnv:
+  # CHAT-pbup: BASE_URL deprecated alias, MOSES_BASE_PATH canonical.
+  BASE_URL: ""
+  MOSES_BASE_PATH: ""
+  # Embedding policy envs read by the Go runtime to render CSP frame-ancestors.
+  MOSES_EMBEDDING_FRAMING: ""
+  MOSES_EMBEDDING_ALLOWED_ANCESTORS: ""
+  MOSES_EMBEDDING_REPORT_URI: ""
