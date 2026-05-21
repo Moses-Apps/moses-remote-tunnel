@@ -509,6 +509,33 @@
     }
   });
 
+  // Copy-to-clipboard for the Tailscale ACL snippet (step 2).
+  var btnCopyAcl = document.getElementById('btn-copy-acl');
+  var aclSnippet = document.getElementById('acl-snippet');
+  if (btnCopyAcl && aclSnippet) {
+    btnCopyAcl.addEventListener('click', function () {
+      var text = aclSnippet.textContent;
+      var done = function () {
+        btnCopyAcl.textContent = 'Copied';
+        btnCopyAcl.classList.add('copied');
+        setTimeout(function () {
+          btnCopyAcl.textContent = 'Copy';
+          btnCopyAcl.classList.remove('copied');
+        }, 1500);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done).catch(function () { /* blocked */ });
+      } else {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); done(); } catch (e) { /* ignore */ }
+        document.body.removeChild(ta);
+      }
+    });
+  }
+
   // Initial load: status, then edge auto-detect, then a gentle poll.
   refresh().then(detectEdge);
   setInterval(refresh, 10000);

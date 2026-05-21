@@ -107,14 +107,35 @@
               </p>
               <ol class="manual-list">
                 <li>Open your <a href="https://login.tailscale.com/admin/acls/file" target="_blank" rel="noopener noreferrer">Tailscale admin console &rarr; Access controls</a>.</li>
-                <li>Add a <code>nodeAttrs</code> entry granting the <code>funnel</code> attribute to this connector (or to all your nodes).</li>
-                <li>Save the ACL file.</li>
+                <li>
+                  Tailscale offers a one-click <strong>&ldquo;Add Funnel to
+                  policy&rdquo;</strong> action right there &mdash; use it and
+                  skip to step&nbsp;4. To edit by hand instead, paste the
+                  snippet below into the policy file. It is a top-level key; if
+                  a <code>nodeAttrs</code> key already exists, add just the
+                  inner <code>{ &hellip; }</code> object to its array.
+                </li>
+                <li><strong>Save</strong> the policy file.</li>
               </ol>
+              <div class="code-block">
+                <pre id="acl-snippet"><code>"nodeAttrs": [
+  {
+    "target": ["autogroup:member"],
+    "attr":   ["funnel"],
+  },
+],</code></pre>
+                <button class="btn-copy" id="btn-copy-acl" type="button">Copy</button>
+              </div>
               <p class="step-text">
-                Full instructions:
+                This grants Funnel to <strong>all your Tailscale nodes</strong>
+                &mdash; fine for a personal setup; to limit it to this connector
+                only, target a node tag instead. The tailnet also needs
+                <strong>MagicDNS</strong> and <strong>HTTPS certificates</strong>
+                enabled (admin console &rarr; DNS) &mdash; Tailscale provisions
+                the certificates automatically. Full detail:
                 <a href="https://tailscale.com/kb/1223/funnel" target="_blank" rel="noopener noreferrer">Tailscale Funnel guide</a>
                 and the
-                <a href="https://tailscale.com/kb/1337/acl-syntax#node-attributes" target="_blank" rel="noopener noreferrer">ACL node-attributes reference</a>.
+                <a href="https://tailscale.com/docs/reference/syntax/policy-file" target="_blank" rel="noopener noreferrer">policy-file syntax reference</a>.
               </p>
               <div class="step-actions">
                 <label class="check-confirm">
