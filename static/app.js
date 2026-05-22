@@ -456,16 +456,26 @@
   // cookie-authenticated POST is rejected 403 unless it echoes the platform's
   // double-submit CSRF token in the X-CSRF-Token request header. The token
   // lives in an httpOnly `csrf_token` cookie (unreadable from JS), but the
-  // platform's global GetCSRFTokenMiddleware also mirrors that same token in
-  // the X-CSRF-Token *response* header on every request — including the
-  // unauthenticated, CSRF-exempt root-relative GET /health. So a same-origin
-  // GET /health both (a) ensures the csrf_token cookie is set and (b) hands us
-  // the matching token value to echo. This is the exact pattern the Moses
-  // frontend itself uses to bootstrap CSRF (see frontend App.tsx).
+  // platform's global GetCSRFTokenMiddleware mirrors that same token in the
+  // X-CSRF-Token *response* header — so any GET that runs that middleware both
+  // (a) ensures the csrf_token cookie is set and (b) hands us the matching
+  // token value to echo.
+  //
+  // BOOTSTRAP TARGET — must be a /api/v1/* route. GetCSRFTokenMiddleware is
+  // registered on the platform router *inside* RegisterRoutes (step 2,
+  // setupGlobalMiddleware). The platform's root GET /health is registered in
+  // cmd/server/main.go BEFORE RegisterRoutes runs, so it does NOT carry
+  // GetCSRFTokenMiddleware and never emits an X-CSRF-Token header — bootstrap-
+  // ping CSRF from /health silently yields '' and the propose POST then 403s.
+  // We instead hit /api/v1/status-banner: a public, unauthenticated GET
+  // registered in registerPublicRoutes (step 3, AFTER setupGlobalMiddleware),
+  // so it runs GetCSRFTokenMiddleware and returns the token in the response
+  // header. This is root-relative for the same reason maybeProposeHostname is —
+  // the endpoint belongs to the PLATFORM, which owns the document origin.
   //
   // Resolves to the token string, or '' if it could not be obtained.
   function fetchPlatformCSRFToken() {
-    return fetch('/health', { method: 'GET', credentials: 'same-origin' })
+    return fetch('/api/v1/status-banner', { method: 'GET', credentials: 'same-origin' })
       .then(function (r) {
         return r.headers.get('X-CSRF-Token') || '';
       })
