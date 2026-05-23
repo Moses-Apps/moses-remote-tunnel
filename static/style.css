@@ -1,14 +1,34 @@
 :root {
-  --bg: #0f1117;
-  --surface: #1a1d27;
-  --border: #2a2d3a;
-  --text: #e1e4ed;
-  --text-muted: #8b8fa3;
-  --primary: #6366f1;
-  --primary-hover: #4f52d6;
+  color-scheme: light dark;
+  --bg: #f8fafc;
+  --surface: #ffffff;
+  --border: #e2e8f0;
+  --text: #0f172a;
+  --text-muted: #64748b;
+  --primary: #4f46e5;
+  --primary-hover: #4338ca;
   --danger: #ef4444;
   --warn: #f59e0b;
   --success: #22c55e;
+  --scope-warn-bg: #fef3c7;
+  --btn-copy-hover-bg: #cbd5e1;
+  --btn-danger-hover-bg: #dc2626;
+  --copied-text: #06210f;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1117;
+    --surface: #1a1d27;
+    --border: #2a2d3a;
+    --text: #e1e4ed;
+    --text-muted: #8b8fa3;
+    --primary: #6366f1;
+    --primary-hover: #4f52d6;
+    --scope-warn-bg: #1f1a12;
+    --btn-copy-hover-bg: #353948;
+    --btn-danger-hover-bg: #d63b3b;
+  }
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -270,7 +290,7 @@ code {
 .scope-warn {
   font-size: 12px;
   color: var(--warn);
-  background: #1f1a12;
+  background: var(--scope-warn-bg);
   border: 1px solid var(--warn);
   border-radius: 6px;
   padding: 10px;
@@ -351,8 +371,8 @@ code {
   font-size: 13px;
   cursor: pointer;
 }
-.btn-copy:hover { background: #353948; }
-.btn-copy.copied { background: var(--success); color: #06210f; }
+.btn-copy:hover { background: var(--btn-copy-hover-bg); }
+.btn-copy.copied { background: var(--success); color: var(--copied-text); }
 
 /* QR code. */
 .qr-wrap {
@@ -389,7 +409,7 @@ code {
 .btn-toggle:hover:not(:disabled) { background: var(--primary-hover); }
 .btn-toggle:disabled { opacity: 0.5; cursor: not-allowed; }
 .btn-toggle.danger { background: var(--danger); }
-.btn-toggle.danger:hover:not(:disabled) { background: #d63b3b; }
+.btn-toggle.danger:hover:not(:disabled) { background: var(--btn-danger-hover-bg); }
 
 .action-error {
   color: var(--danger);
@@ -454,3 +474,22 @@ code {
 }
 .propose-status.ok { color: var(--success); }
 .propose-status.warn { color: var(--warn); }
+
+/* Mobile tap targets — bump interactive controls to ≥44px on phones. */
+@media (max-width: 640px) {
+  .btn-toggle,
+  .btn-copy,
+  .btn-save,
+  .field input,
+  .check-confirm input,
+  .scope-option input {
+    min-height: 44px;
+  }
+  .scope-option,
+  .check-confirm {
+    padding: 14px 12px;
+  }
+  .app {
+    padding: 24px 16px;
+  }
+}
