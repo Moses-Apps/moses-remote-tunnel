@@ -15,7 +15,7 @@ Built on the `fullstack-unified` Moses app template: one Go binary, plain HTML/C
 
 The single Go binary does **three jobs in one process**:
 
-1. **HTTP control server** — the control-panel UI + `/health` + `/api/openapi.json` + the `/api/v1/*` control endpoints. This is the standard Moses app pattern: `MOSES_BASE_PATH` sub-path routing, the `withMosesHeaders` / `withEmbeddingHeaders` middleware, the BLF-J browser-logger meta tag, the `internal/config` tenant contract.
+1. **HTTP control server** — the control-panel UI + `/health` + `/api/openapi.json` + the `/api/v1/*` control endpoints. This is the standard Moses app pattern: `MOSES_BASE_PATH` sub-path routing, the `withEmbeddingHeaders` (CSP/embedding) middleware, the BLF-J browser-logger meta tag, the `internal/config` tenant contract.
 2. **Tunnel client** — a Tailscale node embedded via the [`tsnet`](https://pkg.go.dev/tailscale.com/tsnet) library. It joins a tailnet with an auth key (or an interactive login) and opens a listener: `ListenFunnel(":443")` for `funnel` mode (public, Tailscale terminates TLS upstream) or `ListenTLS(":443")` for `tailnet` mode (tailnet-only, HTTPS terminated in-process with the node's `<node>.<tailnet>.ts.net` certificate so Moses's `Secure` / `SameSite=None` cookies hold).
 3. **Reverse proxy** — inbound traffic arriving over the listener is reverse-proxied (`net/http/httputil`) to the in-cluster Moses edge. The proxy is identical in both access modes; only the listener differs.
 
@@ -212,16 +212,15 @@ helm install moses-tunnel-test . \
   --set images.app.repository=<your-registry>/moses-tunnel-app \
   --set images.app.tag=latest \
   --set tailscale.authKeySecretName=tailscale-authkey \
-  --set edge.url=http://envoy-moses-moses-<hash>.envoy-gateway-system.svc.cluster.local
+  --set edge.url="$EDGE_URL"
 ```
 
 > **Edge URL.** When the connector is deployed **by Moses**, the platform
-> resolves the in-cluster edge and injects `MOSES_EDGE_URL` automatically
-> (CHAT-t4l6c.2), so you do not set it by hand. The `--set edge.url=…` above is
-> only for **standalone** installs. With Envoy Gateway the edge Service is the
-> generated data-plane Service `envoy-<gwNamespace>-<gwName>-<hash>` in
-> `envoy-gateway-system` (not a static `moses-gateway` name) — find it with
-> `kubectl -n envoy-gateway-system get svc -l gateway.envoyproxy.io/owning-gateway-name=moses`.
+> resolves the in-cluster edge and injects `MOSES_EDGE_URL` automatically — you
+> do not set it by hand. The `--set edge.url=…` above is only for **standalone**
+> installs. The edge is your gateway's in-cluster data-plane Service; with Envoy
+> Gateway its name is generated, so discover it by label rather than guessing:
+> `kubectl -n envoy-gateway-system get svc -l gateway.envoyproxy.io/owning-gateway-name=<gateway>`.
 
 Create the Secret first:
 

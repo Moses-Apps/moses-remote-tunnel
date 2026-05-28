@@ -506,7 +506,7 @@
           },
           "edgeURL": {
             "type": "string",
-            "description": "Absolute URL of the in-cluster Moses edge, e.g. http://envoy-moses-moses-<hash>.envoy-gateway-system.svc.cluster.local. Normally injected automatically as MOSES_EDGE_URL when deployed by Moses."
+            "description": "Absolute URL of the in-cluster Moses edge. Injected automatically as MOSES_EDGE_URL when deployed by Moses; set manually only for standalone installs."
           },
           "hostname": {
             "type": "string",

@@ -106,7 +106,7 @@ be (re)configured from its UI without a `helm upgrade`.
 ## Architecture
 
 - `main.go` — the HTTP control server + handlers. Standard Moses app pattern:
-  `MOSES_BASE_PATH` routing, `withMosesHeaders` / `withEmbeddingHeaders`,
+  `MOSES_BASE_PATH` routing, `withEmbeddingHeaders` (CSP/embedding),
   the BLF-J browser-logger meta tag, the `internal/config` tenant contract.
   `registerAPIRoutes` is the single source of truth for routes.
 - `internal/tunnel/` — the tunnel itself:

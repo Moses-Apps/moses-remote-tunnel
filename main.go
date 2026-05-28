@@ -13,7 +13,7 @@
 //	(a) HTTP control server  — the control-panel UI + /health +
 //	    /api/openapi.json + /api/v1/* control endpoints. This is the
 //	    fullstack-unified template pattern, unchanged: MOSES_BASE_PATH
-//	    routing, withMosesHeaders / withEmbeddingHeaders middleware, the
+//	    routing, withEmbeddingHeaders (CSP/embedding) middleware, the
 //	    BLF-J index template, the internal/config tenant contract.
 //	(b) Tunnel client        — a Tailscale node embedded via
 //	    tailscale.com/tsnet (package internal/tunnel). Joins a tailnet with
@@ -212,10 +212,14 @@ func main() {
 
 	srv := &http.Server{
 		Addr: ":" + port,
-		// CHAT-pbup: WithEmbeddingHeaders emits Content-Security-Policy:
-		// frame-ancestors per the MOSES_EMBEDDING_FRAMING env var on every
-		// HTML response. JSON / OpenAPI responses skip the header.
-		Handler:      withMosesHeaders(withEmbeddingHeaders(mux)),
+		// No CORS headers: the control panel is served same-origin by this
+		// binary, and the platform's WorkspaceToolProxy calls this API
+		// in-cluster server-to-server (no browser, no preflight). The platform
+		// origin is per-install dynamic, so there is no fixed origin to allow.
+		// withEmbeddingHeaders emits the Content-Security-Policy frame-ancestors
+		// policy (MOSES_EMBEDDING_FRAMING) on HTML responses; JSON / OpenAPI
+		// responses skip it.
+		Handler:      withEmbeddingHeaders(mux),
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 15 * time.Second,
 		IdleTimeout:  60 * time.Second,
@@ -403,24 +407,6 @@ func withEmbeddingHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Content-Security-Policy", policy)
 		if resolvedEmbeddingPolicy.xFrameOptions != "" {
 			w.Header().Set("X-Frame-Options", resolvedEmbeddingPolicy.xFrameOptions)
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-// withMosesHeaders adds CORS headers for development convenience.
-//
-// SECURITY WARNING: This template uses permissive CORS (Allow-Origin: "*") for
-// development convenience. For production deployments, restrict this to your
-// actual domain(s).
-func withMosesHeaders(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusOK)
-			return
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -628,7 +614,7 @@ func handleTunnelConfigSave(w http.ResponseWriter, r *http.Request) {
 			u, err := url.Parse(v)
 			if err != nil || u.Scheme == "" || u.Host == "" {
 				writeTunnelError(w, http.StatusBadRequest,
-					"edgeURL must be an absolute URL, e.g. http://envoy-moses-moses-<hash>.envoy-gateway-system.svc.cluster.local")
+					"edgeURL must be an absolute URL including scheme and host, e.g. http://host:port")
 				return
 			}
 			req.EdgeURL = &v
