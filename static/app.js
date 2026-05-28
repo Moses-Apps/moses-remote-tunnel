@@ -82,6 +82,12 @@
   // hostname changes so a new hostname is re-proposed gracefully.
   var proposedHostname = '';
   var proposeInFlight = false;
+  // edgeDetectFailed remembers that the auto-detect probe resolved with
+  // detected=false. It drives the explicit edge error state + auto-expand of
+  // the Advanced manual-edge-URL block, and feeds the disabled-Enable hint so
+  // the user is told the edge probe failed (rather than the generic
+  // "finish steps 1–4" message). Cleared once a manual edge URL is saved.
+  var edgeDetectFailed = false;
   // Resolved connector state, refreshed on every poll.
   var state = {
     configured: false,     // auth key OR completed interactive login + edge
@@ -183,11 +189,21 @@
 
     // The Enable button is gated on every prerequisite.
     var ready = step1Done && step2Done && step3Done && state.edgeURLConfigured;
+    // Edge is the ONLY missing gate when steps 1–3 are done but the edge URL
+    // is still unconfigured — call that out specifically instead of the
+    // generic "finish steps 1–4" message, especially after a failed probe.
+    var edgeOnlyMissing = step1Done && step2Done && step3Done && !state.edgeURLConfigured;
     var hint = document.getElementById('final-hint');
     if (hint) {
-      hint.textContent = ready
-        ? 'All set — use the Enable button at the top to bring the tunnel up.'
-        : 'Finish steps 1–4 above, then the Enable button at the top turns on.';
+      if (ready) {
+        hint.textContent = 'All set — use the Enable button at the top to bring the tunnel up.';
+      } else if (edgeOnlyMissing) {
+        hint.textContent = edgeDetectFailed
+          ? 'Edge URL not detected — set it under Advanced above, then the Enable button at the top turns on.'
+          : 'Set the edge URL above (it is still detecting), then the Enable button at the top turns on.';
+      } else {
+        hint.textContent = 'Finish steps 1–4 above, then the Enable button at the top turns on.';
+      }
     }
     if (!state.running && !state.enabled) {
       el.btnToggle.disabled = !ready;
@@ -215,8 +231,14 @@
       el.cfgAppPath.value = state.appPathPrefix || '';
     }
 
+    // A configured edge URL clears any prior auto-detect failure so the row +
+    // hint stop nagging once the user (or the env) supplies one.
+    if (state.edgeURLConfigured) edgeDetectFailed = false;
+
     // Edge value (read-only display); the Advanced manual field mirrors it.
-    if (el.edgeValue) {
+    // Don't clobber the explicit auto-detect error message: detectEdge() owns
+    // the edge row when the probe failed and no manual URL is configured.
+    if (el.edgeValue && !(edgeDetectFailed && !state.edgeURLConfigured)) {
       el.edgeValue.textContent = state.edgeURL || 'not detected';
       el.edgeValue.className = 'edge-value mono' + (state.edgeURL ? ' ok' : ' missing');
     }
@@ -345,6 +367,7 @@
       .then(function (d) {
         if (!d) return;
         if (d.detected && d.edgeURL) {
+          edgeDetectFailed = false;
           if (el.edgeValue) {
             el.edgeValue.textContent = d.edgeURL + (d.label ? '  (' + d.label + ')' : '');
             el.edgeValue.className = 'edge-value mono ok';
@@ -354,9 +377,20 @@
           if (!state.edgeURLConfigured) {
             saveConfig({ edgeURL: d.edgeURL }, true);
           }
-        } else if (el.edgeValue && !state.edgeURLConfigured) {
-          el.edgeValue.textContent = 'not detected — set it under Advanced';
-          el.edgeValue.className = 'edge-value mono missing';
+        } else if (!state.edgeURLConfigured) {
+          // Probe came back detected=false and no manual edge URL is on record.
+          // Put the edge row into an explicit error state and auto-expand the
+          // Advanced manual-edge-URL block so the field is visible. In an Envoy
+          // Gateway deploy the real edge service has an unguessable hashed name
+          // (envoy-<gwNs>-<gwName>-<hash>) that the static probe list cannot
+          // find, so the manual field is the user's path forward.
+          edgeDetectFailed = true;
+          if (el.edgeValue) {
+            el.edgeValue.textContent = "Couldn't auto-detect the Moses edge — enter it manually below";
+            el.edgeValue.className = 'edge-value mono missing';
+          }
+          if (el.advEdge) el.advEdge.hidden = false;
+          renderSteps();
         }
       })
       .catch(function () { /* detection is best-effort */ });

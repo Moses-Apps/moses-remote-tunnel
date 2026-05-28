@@ -436,6 +436,18 @@ type EdgeCandidate struct {
 // Envoy Gateway; a stock cluster may instead run ingress-nginx. The Moses
 // gateway Service inside the platform namespace is tried first because that is
 // what a Moses install actually fronts the /apps route with.
+//
+// LIMITATION — Envoy Gateway data-plane Services are NOT probeable by static
+// name. Envoy Gateway names each Gateway's data-plane Service
+// "envoy-<gwNs>-<gwName>-<hash>" (e.g. envoy-moses-moses-0cea4b3d in namespace
+// envoy-gateway-system), where <hash> is derived per-Gateway and is not
+// guessable. A deployed connector pod has no Kubernetes API access, so it
+// cannot enumerate Services to discover that name — the entries below only
+// cover the static, well-known names. In an Envoy Gateway deploy the operator
+// /platform must inject the resolved edge via the MOSES_EDGE_URL env var
+// (always preferred over this probe, see DetectEdge), or the user must set it
+// manually under the control panel's Advanced → edge-URL field. Do NOT add a
+// guessed hashed name here. (Platform-side auto-injection: CHAT-t4l6c.2.)
 var edgeCandidates = []EdgeCandidate{
 	{Label: "Moses gateway (moses namespace)", URL: "http://moses-gateway.moses.svc.cluster.local", host: "moses-gateway.moses.svc.cluster.local:80"},
 	{Label: "Envoy Gateway (envoy-gateway-system)", URL: "http://envoy-gateway.envoy-gateway-system.svc.cluster.local", host: "envoy-gateway.envoy-gateway-system.svc.cluster.local:80"},

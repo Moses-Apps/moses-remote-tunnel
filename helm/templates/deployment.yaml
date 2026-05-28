@@ -82,7 +82,7 @@ spec:
             - name: MOSES_EMBEDDING_REPORT_URI
               value: {{ default $.Values.moses.embedding.reportUri (index $.Values.globalEnv "MOSES_EMBEDDING_REPORT_URI") | quote }}
             {{- range $key, $value := $.Values.globalEnv }}
-            {{- if not (has $key (list "MOSES_BASE_PATH" "BASE_URL" "MOSES_EMBEDDING_FRAMING" "MOSES_EMBEDDING_ALLOWED_ANCESTORS" "MOSES_EMBEDDING_REPORT_URI")) }}
+            {{- if not (has $key (list "MOSES_BASE_PATH" "BASE_URL" "MOSES_EMBEDDING_FRAMING" "MOSES_EMBEDDING_ALLOWED_ANCESTORS" "MOSES_EMBEDDING_REPORT_URI" "MOSES_EDGE_URL")) }}
             - name: {{ $key }}
               value: {{ $value | quote }}
             {{- end }}
@@ -105,8 +105,13 @@ spec:
             {{- end }}
             - name: TS_STATE_DIR
               value: {{ $.Values.tailscale.stateDir | default "/var/lib/moses-tunnel/tsnet" | quote }}
+            {{- /* CHAT-t4l6c.2: when deployed by Moses the platform resolves the
+                   Envoy Gateway data-plane Service and injects it as
+                   globalEnv.MOSES_EDGE_URL — prefer that over the chart's
+                   edge.url (the standalone-install fallback). Excluded from the
+                   globalEnv range above so it is emitted exactly once here. */}}
             - name: MOSES_EDGE_URL
-              value: {{ $.Values.edge.url | quote }}
+              value: {{ default $.Values.edge.url (index $.Values.globalEnv "MOSES_EDGE_URL") | quote }}
             - name: MOSES_TUNNEL_AUTOSTART
               value: {{ $.Values.tailscale.autoStart | default false | quote }}
             {{- /* Feature A: deploy-time default exposure scope. Both the

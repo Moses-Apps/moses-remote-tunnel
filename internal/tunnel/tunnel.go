@@ -587,7 +587,7 @@ func newEdgeProxy(edgeURL string) (*httputil.ReverseProxy, error) {
 		return nil, err
 	}
 	if target.Scheme == "" || target.Host == "" {
-		return nil, errors.New("MOSES_EDGE_URL must be an absolute URL, e.g. http://moses-gateway.moses.svc.cluster.local")
+		return nil, errors.New("MOSES_EDGE_URL must be an absolute URL, e.g. http://envoy-moses-moses-<hash>.envoy-gateway-system.svc.cluster.local")
 	}
 	return &httputil.ReverseProxy{
 		Director: func(req *http.Request) {

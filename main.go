@@ -628,7 +628,7 @@ func handleTunnelConfigSave(w http.ResponseWriter, r *http.Request) {
 			u, err := url.Parse(v)
 			if err != nil || u.Scheme == "" || u.Host == "" {
 				writeTunnelError(w, http.StatusBadRequest,
-					"edgeURL must be an absolute URL, e.g. http://moses-gateway.moses.svc.cluster.local")
+					"edgeURL must be an absolute URL, e.g. http://envoy-moses-moses-<hash>.envoy-gateway-system.svc.cluster.local")
 				return
 			}
 			req.EdgeURL = &v

@@ -212,8 +212,16 @@ helm install moses-tunnel-test . \
   --set images.app.repository=<your-registry>/moses-tunnel-app \
   --set images.app.tag=latest \
   --set tailscale.authKeySecretName=tailscale-authkey \
-  --set edge.url=http://moses-gateway.moses.svc.cluster.local
+  --set edge.url=http://envoy-moses-moses-<hash>.envoy-gateway-system.svc.cluster.local
 ```
+
+> **Edge URL.** When the connector is deployed **by Moses**, the platform
+> resolves the in-cluster edge and injects `MOSES_EDGE_URL` automatically
+> (CHAT-t4l6c.2), so you do not set it by hand. The `--set edge.url=…` above is
+> only for **standalone** installs. With Envoy Gateway the edge Service is the
+> generated data-plane Service `envoy-<gwNamespace>-<gwName>-<hash>` in
+> `envoy-gateway-system` (not a static `moses-gateway` name) — find it with
+> `kubectl -n envoy-gateway-system get svc -l gateway.envoyproxy.io/owning-gateway-name=moses`.
 
 Create the Secret first:
 
