@@ -109,6 +109,46 @@ func TestRoutes_TunnelControlEndpointsUnderBasePath(t *testing.T) {
 	}
 }
 
+// TestCSRF_FetchMetadataOnMutatingEndpoints verifies that the connector's own
+// state-changing control endpoints reject cross-site (and cross-subdomain
+// same-site) browser requests via Sec-Fetch-Site, while letting same-origin,
+// user-initiated, and non-browser (header-absent) requests through. The
+// tenant check is disabled here to isolate the CSRF behaviour.
+func TestCSRF_FetchMetadataOnMutatingEndpoints(t *testing.T) {
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	tunnelManager = tunnel.NewManager(tunnel.Config{})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	mux := http.NewServeMux()
+	registerAPIRoutes(mux, "")
+
+	// disable on an idle manager returns 200 when the request is allowed,
+	// so it cleanly distinguishes "blocked (403)" from "passed the guard".
+	const path = "/api/v1/tunnel/disable"
+
+	for _, site := range []string{"cross-site", "same-site"} {
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		req.Header.Set("Sec-Fetch-Site", site)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("Sec-Fetch-Site=%q: got %d, want 403 (cross-origin CSRF must be blocked)", site, rec.Code)
+		}
+	}
+
+	for _, site := range []string{"same-origin", "none", ""} {
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		if site != "" {
+			req.Header.Set("Sec-Fetch-Site", site)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code == http.StatusForbidden {
+			t.Errorf("Sec-Fetch-Site=%q: got 403, want allowed through to handler", site)
+		}
+	}
+}
+
 // CHAT-8qiu0 acceptance check: the OpenAPI spec's servers[] (if present)
 // MUST stay base-path-free — the platform's openapi_parser folds
 // servers[0].url into endpoint.Path and the proxy prepends MOSES_BASE_PATH.
