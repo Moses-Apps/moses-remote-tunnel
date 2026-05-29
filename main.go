@@ -367,6 +367,39 @@ func enforceTenantMatch(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// rejectCrossSiteCSRF blocks browser-initiated cross-site (and cross-
+// subdomain "same-site") state-changing requests using the Sec-Fetch-Site
+// fetch-metadata header. This is the CSRF defense for the connector's OWN
+// mutating control endpoints — enable / disable / reconfigure flip a
+// public-internet exposure switch, so a forged request from another origin
+// reaching them matters even though the platform ingress ForwardAuth is the
+// primary access gate. Modern browsers send Sec-Fetch-Site on every request
+// and forbid scripts from spoofing it, and the connector emits no permissive
+// CORS headers, so a page on another origin cannot drive these endpoints.
+//
+// Allowed: header absent (non-browser server-to-server callers, or older
+// browsers — a CSRF attack requires a victim's modern browser, which always
+// sends the header), "same-origin", or "none" (user-initiated, e.g. a typed
+// URL — not a forgery). Rejected (403): "cross-site" and "same-site".
+//
+// Rejecting "same-site" is safe because the control panel HTML and this API
+// are served by the SAME binary at the SAME origin under one subpath, so a
+// legitimate panel call is always "same-origin", never "same-site". If the
+// serving model ever split the panel and API across sibling subdomains this
+// would need revisiting.
+//
+// Returns true when it has written the 403 and the caller should stop.
+func rejectCrossSiteCSRF(w http.ResponseWriter, r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "", "same-origin", "none":
+		return false
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = w.Write([]byte(`{"error":"cross_site_blocked","code":"E_CROSS_SITE"}`))
+	return true
+}
+
 // embeddingPolicy is the resolved CSP frame-ancestors policy this server
 // emits on HTML responses. Set once at startup from env vars (CHAT-pbup).
 type embeddingPolicy struct {
@@ -487,6 +520,9 @@ func handleTunnelEnable(w http.ResponseWriter, r *http.Request) {
 		writeMethodNotAllowed(w)
 		return
 	}
+	if rejectCrossSiteCSRF(w, r) {
+		return
+	}
 	if enforceTenantMatch(w, r) {
 		return
 	}
@@ -522,6 +558,9 @@ func handleTunnelEnable(w http.ResponseWriter, r *http.Request) {
 func handleTunnelDisable(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeMethodNotAllowed(w)
+		return
+	}
+	if rejectCrossSiteCSRF(w, r) {
 		return
 	}
 	if enforceTenantMatch(w, r) {
@@ -592,6 +631,9 @@ func handleTunnelConfig(w http.ResponseWriter, r *http.Request) {
 
 // handleTunnelConfigSave implements POST /api/v1/tunnel/config.
 func handleTunnelConfigSave(w http.ResponseWriter, r *http.Request) {
+	if rejectCrossSiteCSRF(w, r) {
+		return
+	}
 	if enforceTenantMatch(w, r) {
 		return
 	}
@@ -813,6 +855,9 @@ func handleEdgeDetect(w http.ResponseWriter, r *http.Request) {
 func handleAuthStart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeMethodNotAllowed(w)
+		return
+	}
+	if rejectCrossSiteCSRF(w, r) {
 		return
 	}
 	if enforceTenantMatch(w, r) {
