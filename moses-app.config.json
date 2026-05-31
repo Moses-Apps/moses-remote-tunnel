@@ -5,7 +5,7 @@
   "description": "Securely exposes this Moses install to the public internet through a Tailscale Funnel reverse tunnel. Enable it to reach your workspaces and apps from anywhere on a stable https URL; disable it to take the platform back off the public internet.",
   "appType": "hybrid",
   "entrypoint": "index.html",
-  "templateApiVersion": "moses.ai/v1",
+  "templateApiVersion": "moses-manager.eu/v1",
   "embedding": {
     "framing": "moses-only"
   },
