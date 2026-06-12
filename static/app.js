@@ -647,6 +647,23 @@
       .then(function (d) { if (d) applyAuth(d.auth); })
       .catch(function () { /* keep polling */ });
   }
+  // initAuthState restores the interactive-auth state on page load. The tsnet
+  // node lives in the CONNECTOR and stays authenticated across page reloads,
+  // but state.authenticated is page-local — without this fetch a reload
+  // rendered step 1 as "not connected" even though the node was already
+  // joined (the "connection lost on refresh" bug). A login that was still in
+  // progress when the page reloaded resumes polling so the step completes
+  // without another button click.
+  function initAuthState() {
+    return fetch(base + '/api/v1/tunnel/auth/status')
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) {
+        if (!d || !d.auth) return;
+        applyAuth(d.auth);
+        if (d.auth.inProgress && !d.auth.authenticated) startAuthPoll();
+      })
+      .catch(function () { /* best-effort — the user can re-click Connect */ });
+  }
   function connectTailscale() {
     el.btnConnectTS.disabled = true;
     el.btnConnectTS.textContent = 'Starting…';
@@ -805,7 +822,10 @@
     });
   }
 
-  // Initial load: status, then edge auto-detect, then a gentle poll.
+  // Initial load: status, then edge auto-detect, then a gentle poll. The
+  // auth-state restore runs in parallel — it only flips step 1 to done (or
+  // resumes a half-finished login), so ordering against refresh is harmless.
   refresh().then(detectEdge);
+  initAuthState();
   setInterval(refresh, 10000);
 })();
