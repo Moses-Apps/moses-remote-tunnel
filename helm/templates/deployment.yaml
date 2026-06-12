@@ -67,22 +67,39 @@ spec:
             {{- end }}
           {{- end }}
           env:
+            {{- /* The Moses platform injects per-pod env under TOP-LEVEL
+                   .Values.env on single-image deploys and .Values.globalEnv on
+                   multi-image deploys (agent_helm_provisioner.go) — a chart
+                   must consume BOTH or platform wiring like MOSES_TENANT_ID /
+                   MOSES_DEPLOYED silently never reaches the pod. Keys the
+                   chart derives itself are excluded from both ranges so every
+                   env name is emitted exactly once (K8s keeps the LAST
+                   duplicate, which would clobber the platform value). */}}
+            {{- $penv := $.Values.env | default dict }}
+            {{- $genv := $.Values.globalEnv | default dict }}
+            {{- $derived := list "MOSES_BASE_PATH" "BASE_URL" "MOSES_EMBEDDING_FRAMING" "MOSES_EMBEDDING_ALLOWED_ANCESTORS" "MOSES_EMBEDDING_REPORT_URI" "MOSES_EDGE_URL" }}
             {{- /* CHAT-pbup Bug 6: derive MOSES_* env from moses.* values when
-                   globalEnv doesn't set them, so `helm install --set moses.basePath=...`
-                   produces a working container even without the platform's
-                   globalEnv overrides. globalEnv keys still win when set. */}}
+                   the platform doesn't set them, so `helm install --set
+                   moses.basePath=...` produces a working container. Platform
+                   values win: top-level env first, then globalEnv. */}}
             - name: MOSES_BASE_PATH
-              value: {{ default $.Values.moses.basePath (index $.Values.globalEnv "MOSES_BASE_PATH") | quote }}
+              value: {{ default "" (coalesce (index $penv "MOSES_BASE_PATH") (index $genv "MOSES_BASE_PATH") $.Values.moses.basePath) | quote }}
             - name: BASE_URL
-              value: {{ default $.Values.moses.basePath (index $.Values.globalEnv "BASE_URL") | quote }}
+              value: {{ default "" (coalesce (index $penv "BASE_URL") (index $genv "BASE_URL") $.Values.moses.basePath) | quote }}
             - name: MOSES_EMBEDDING_FRAMING
-              value: {{ default $.Values.moses.embedding.framing (index $.Values.globalEnv "MOSES_EMBEDDING_FRAMING") | quote }}
+              value: {{ default "" (coalesce (index $penv "MOSES_EMBEDDING_FRAMING") (index $genv "MOSES_EMBEDDING_FRAMING") $.Values.moses.embedding.framing) | quote }}
             - name: MOSES_EMBEDDING_ALLOWED_ANCESTORS
-              value: {{ default (join " " $.Values.moses.embedding.allowedAncestors) (index $.Values.globalEnv "MOSES_EMBEDDING_ALLOWED_ANCESTORS") | quote }}
+              value: {{ default "" (coalesce (index $penv "MOSES_EMBEDDING_ALLOWED_ANCESTORS") (index $genv "MOSES_EMBEDDING_ALLOWED_ANCESTORS") (join " " $.Values.moses.embedding.allowedAncestors)) | quote }}
             - name: MOSES_EMBEDDING_REPORT_URI
-              value: {{ default $.Values.moses.embedding.reportUri (index $.Values.globalEnv "MOSES_EMBEDDING_REPORT_URI") | quote }}
-            {{- range $key, $value := $.Values.globalEnv }}
-            {{- if not (has $key (list "MOSES_BASE_PATH" "BASE_URL" "MOSES_EMBEDDING_FRAMING" "MOSES_EMBEDDING_ALLOWED_ANCESTORS" "MOSES_EMBEDDING_REPORT_URI" "MOSES_EDGE_URL")) }}
+              value: {{ default "" (coalesce (index $penv "MOSES_EMBEDDING_REPORT_URI") (index $genv "MOSES_EMBEDDING_REPORT_URI") $.Values.moses.embedding.reportUri) | quote }}
+            {{- range $key, $value := $penv }}
+            {{- if not (has $key $derived) }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- end }}
+            {{- range $key, $value := $genv }}
+            {{- if and (not (has $key $derived)) (not (hasKey $penv $key)) }}
             - name: {{ $key }}
               value: {{ $value | quote }}
             {{- end }}
@@ -107,11 +124,12 @@ spec:
               value: {{ $.Values.tailscale.stateDir | default "/var/lib/moses-tunnel/tsnet" | quote }}
             {{- /* CHAT-t4l6c.2: when deployed by Moses the platform resolves the
                    Envoy Gateway data-plane Service and injects it as
-                   globalEnv.MOSES_EDGE_URL — prefer that over the chart's
-                   edge.url (the standalone-install fallback). Excluded from the
-                   globalEnv range above so it is emitted exactly once here. */}}
+                   env.MOSES_EDGE_URL + globalEnv.MOSES_EDGE_URL — prefer those
+                   over the chart's edge.url (the standalone-install fallback).
+                   Excluded from both ranges above so it is emitted exactly
+                   once here. */}}
             - name: MOSES_EDGE_URL
-              value: {{ default $.Values.edge.url (index $.Values.globalEnv "MOSES_EDGE_URL") | quote }}
+              value: {{ default "" (coalesce (index $penv "MOSES_EDGE_URL") (index $genv "MOSES_EDGE_URL") $.Values.edge.url) | quote }}
             - name: MOSES_TUNNEL_AUTOSTART
               value: {{ $.Values.tailscale.autoStart | default false | quote }}
             {{- /* Feature A: deploy-time default exposure scope. Both the

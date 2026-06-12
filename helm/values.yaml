@@ -109,7 +109,17 @@ services:
       path: /health
     ingress: true
 
+# env — TOP-LEVEL per-pod env map. On single-image deploys the Moses platform
+# injects its wiring here (MOSES_TENANT_ID, MOSES_DEPLOYED, MOSES_USER_ID,
+# MOSES_BASE_PATH, MOSES_EDGE_URL, MOSES_API_BASE, ...); the deployment
+# template renders every key. Empty by default for standalone installs.
+env: {}
+
 globalEnv:
+  # globalEnv — the multi-image twin of env: the platform injects shared keys
+  # here on multi-image deploys (and MOSES_EDGE_URL on every deploy). Keys
+  # also present in env are skipped at render time so each name is emitted
+  # exactly once.
   # CHAT-pbup: BASE_URL deprecated alias, MOSES_BASE_PATH canonical.
   BASE_URL: ""
   MOSES_BASE_PATH: ""
