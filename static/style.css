@@ -1,71 +1,199 @@
+/* Moses design — moses-tunnel connector UI (vanilla static; no React/Query here).
+   Aligned with the platform Moses Color System: emerald brand + coral accent,
+   three-tier background hierarchy, dark-mode default + [data-theme="light"]
+   (+ a prefers-color-scheme no-JS fallback). Mirrors the
+   fullstack-unified/static vanilla port; legacy aliases keep the existing
+   richer markup classes working unchanged. */
 :root {
-  color-scheme: light dark;
-  --bg: #f8fafc;
-  --surface: #ffffff;
-  --border: #e2e8f0;
-  --text: #0f172a;
-  --text-muted: #64748b;
-  --primary: #4f46e5;
-  --primary-hover: #4338ca;
-  --danger: #ef4444;
-  --warn: #f59e0b;
-  --success: #22c55e;
-  --scope-warn-bg: #fef3c7;
-  --btn-copy-hover-bg: #cbd5e1;
-  --btn-danger-hover-bg: #dc2626;
-  --copied-text: #06210f;
+  color-scheme: dark;
+  --color-page-background: #0F0F0F;
+  --color-primary-background: #1A1A1A;
+  --color-secondary-background: #242424;
+  --color-text-primary: #FAFAFA;
+  --color-text-secondary: #C9CDD4;
+  --color-text-tertiary: #9AA0A8;
+  --color-border-subtle: #2B2B2B;
+  --color-border-strong: #444444;
+  --color-brand-primary: #34D399;
+  --color-brand-primary-hover: #10B981;
+  --color-brand-primary-button: #059669;
+  --color-brand-primary-light: rgba(52, 211, 153, 0.14);
+  --color-accent-cta: #EF4444;
+  --color-success: #34D399;
+  --color-danger: #F87171;
+  --color-warn: #FBBF24;
+  --color-info: #60A5FA;
+  --color-primary-rgb: 52, 211, 153;
+  --color-accent-rgb: 239, 68, 68;
+  --color-warn-rgb: 251, 191, 36;
+  --color-success-rgb: 52, 211, 153;
+  --color-scope-warn-bg: rgba(251, 191, 36, 0.10);
+  --color-copied-text: #06210F;
+  --atmos-dot: rgba(255, 255, 255, 0.035);
+  --atmos-glow: radial-gradient(900px 520px at 88% -8%, rgba(52, 211, 153, 0.10), transparent 60%),
+                radial-gradient(760px 480px at 6% 6%, rgba(96, 165, 250, 0.06), transparent 55%);
+  --font-display: 'Sora', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --radius-md: 10px;
+  --radius-lg: 16px;
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.55);
+  --shadow-glow: 0 0 0 1px rgba(52, 211, 153, 0.25), 0 10px 40px rgba(52, 211, 153, 0.12);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur: 240ms; --dur-fast: 140ms;
+
+  /* Legacy aliases — keep the existing markup classes working. */
+  --bg: var(--color-page-background);
+  --surface: var(--color-primary-background);
+  --border: var(--color-border-subtle);
+  --text: var(--color-text-primary);
+  --text-muted: var(--color-text-secondary);
+  --primary: var(--color-brand-primary);
+  --primary-hover: var(--color-brand-primary-hover);
+  --danger: var(--color-danger);
+  --warn: var(--color-warn);
+  --success: var(--color-success);
+  --scope-warn-bg: var(--color-scope-warn-bg);
+  --btn-copy-hover-bg: var(--color-secondary-background);
+  --btn-danger-hover-bg: var(--color-accent-cta);
+  --copied-text: var(--color-copied-text);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0f1117;
-    --surface: #1a1d27;
-    --border: #2a2d3a;
-    --text: #e1e4ed;
-    --text-muted: #8b8fa3;
-    --primary: #6366f1;
-    --primary-hover: #4f52d6;
-    --scope-warn-bg: #1f1a12;
-    --btn-copy-hover-bg: #353948;
-    --btn-danger-hover-bg: #d63b3b;
+[data-theme="light"] {
+  color-scheme: light;
+  --color-page-background: #F7FAF8;
+  --color-primary-background: #FFFFFF;
+  --color-secondary-background: #EEF3EF;
+  --color-text-primary: #14201A;
+  --color-text-secondary: #475247;
+  --color-text-tertiary: #6B756B;
+  --color-border-subtle: #DCE5DE;
+  --color-border-strong: #B7C3B9;
+  --color-brand-primary: #1A7D48;
+  --color-brand-primary-hover: #177245;
+  --color-brand-primary-button: #1A7D48;
+  --color-brand-primary-light: rgba(26, 125, 72, 0.10);
+  --color-accent-cta: #DC2626;
+  --color-success: #047857;
+  --color-danger: #DC2626;
+  --color-warn: #B45309;
+  --color-info: #2563EB;
+  --color-primary-rgb: 26, 125, 72;
+  --color-accent-rgb: 220, 38, 38;
+  --color-warn-rgb: 180, 83, 9;
+  --color-success-rgb: 4, 120, 87;
+  --color-scope-warn-bg: #FEF3C7;
+  --atmos-dot: rgba(20, 40, 30, 0.05);
+  --shadow-md: 0 6px 18px rgba(16, 40, 28, 0.08);
+  --shadow-lg: 0 16px 40px rgba(16, 40, 28, 0.12);
+  --shadow-glow: 0 0 0 1px rgba(26, 125, 72, 0.25), 0 10px 40px rgba(26, 125, 72, 0.10);
+}
+
+/* No-JS fallback — honour the OS preference when no toggle has run yet. */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --color-page-background: #F7FAF8;
+    --color-primary-background: #FFFFFF;
+    --color-secondary-background: #EEF3EF;
+    --color-text-primary: #14201A;
+    --color-text-secondary: #475247;
+    --color-text-tertiary: #6B756B;
+    --color-border-subtle: #DCE5DE;
+    --color-border-strong: #B7C3B9;
+    --color-brand-primary: #1A7D48;
+    --color-brand-primary-hover: #177245;
+    --color-brand-primary-button: #1A7D48;
+    --color-brand-primary-light: rgba(26, 125, 72, 0.10);
+    --color-accent-cta: #DC2626;
+    --color-success: #047857;
+    --color-danger: #DC2626;
+    --color-warn: #B45309;
+    --color-primary-rgb: 26, 125, 72;
+    --color-accent-rgb: 220, 38, 38;
+    --color-warn-rgb: 180, 83, 9;
+    --color-success-rgb: 4, 120, 87;
+    --color-scope-warn-bg: #FEF3C7;
+    --atmos-dot: rgba(20, 40, 30, 0.05);
+    --shadow-md: 0 6px 18px rgba(16, 40, 28, 0.08);
+    --shadow-lg: 0 16px 40px rgba(16, 40, 28, 0.12);
+    --shadow-glow: 0 0 0 1px rgba(26, 125, 72, 0.25), 0 10px 40px rgba(26, 125, 72, 0.10);
   }
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
 
 body {
-  font-family: -apple-system, BlinkMacSystemFont, 'Inter', sans-serif;
-  background: var(--bg);
-  color: var(--text);
+  font-family: var(--font-sans);
+  background: var(--color-page-background);
+  color: var(--color-text-primary);
   line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  transition: background-color var(--dur) var(--ease-out), color var(--dur) var(--ease-out);
+}
+body::before {
+  content: ''; position: fixed; inset: 0; z-index: -1; pointer-events: none;
+  background-image: var(--atmos-glow), radial-gradient(var(--atmos-dot) 1px, transparent 1px);
+  background-size: auto, 22px 22px;
 }
 
 .app {
-  max-width: 640px;
+  position: relative;
+  max-width: 680px;
   margin: 0 auto;
-  padding: 48px 24px;
+  padding: 64px 24px;
 }
 
-.header { margin-bottom: 32px; }
-.header h1 { font-size: 24px; font-weight: 600; margin-bottom: 4px; }
-.header p { color: var(--text-muted); font-size: 14px; }
+/* Theme toggle */
+.theme-toggle {
+  position: absolute; top: 56px; right: 24px; width: 40px; height: 40px;
+  display: inline-flex; align-items: center; justify-content: center; font-size: 18px; line-height: 1;
+  background: var(--color-secondary-background); color: var(--color-text-secondary);
+  border: 1px solid var(--color-border-subtle); border-radius: 999px; cursor: pointer;
+  transition: transform var(--dur-fast) var(--ease-out), box-shadow var(--dur) var(--ease-out),
+              border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.theme-toggle:hover {
+  color: var(--color-brand-primary); border-color: var(--color-brand-primary);
+  box-shadow: var(--shadow-glow); transform: translateY(-1px);
+}
+.theme-toggle:focus-visible { outline: 2px solid var(--color-accent-cta); outline-offset: 2px; }
+
+.header { margin-bottom: 32px; padding-right: 52px; }
+.header h1 {
+  font-family: var(--font-display); font-size: 32px; font-weight: 700; letter-spacing: -0.02em; margin-bottom: 4px;
+  background: linear-gradient(120deg, var(--color-text-primary) 30%, var(--color-brand-primary));
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.header p { color: var(--color-text-tertiary); font-size: 14px; }
 
 .main { display: flex; flex-direction: column; gap: 16px; }
 
 .card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 20px;
+  position: relative;
+  background: var(--color-primary-background);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-lg);
+  padding: 24px;
+  box-shadow: var(--shadow-md);
+  overflow: hidden;
+  transition: box-shadow var(--dur) var(--ease-out), transform var(--dur) var(--ease-out);
 }
+.card::before {
+  content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px;
+  background: linear-gradient(90deg, var(--color-brand-primary), transparent 65%);
+}
+.card:hover { box-shadow: var(--shadow-lg); }
 
 .card h2 {
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--text-muted);
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-tertiary);
   text-transform: uppercase;
-  letter-spacing: 0.5px;
-  margin-bottom: 12px;
+  letter-spacing: 0.08em;
+  margin-bottom: 14px;
 }
 
 .note-text {
@@ -118,16 +246,16 @@ body {
   justify-content: center;
   font-size: 13px;
   font-weight: 600;
-  background: var(--border);
+  background: var(--color-secondary-background);
   color: var(--text-muted);
 }
 .step-mark.active {
-  background: rgba(99, 102, 241, 0.18);
+  background: var(--color-brand-primary-light);
   color: var(--primary);
   box-shadow: 0 0 0 1px var(--primary);
 }
 .step-mark.done {
-  background: rgba(34, 197, 94, 0.18);
+  background: rgba(var(--color-success-rgb), 0.18);
   color: var(--success);
 }
 
@@ -176,7 +304,7 @@ body {
 .code-block pre {
   margin: 0;
   padding: 10px 12px;
-  background: var(--bg);
+  background: var(--color-secondary-background);
   border: 1px solid var(--border);
   border-radius: 6px;
   overflow-x: auto;
@@ -195,9 +323,9 @@ body {
   right: 6px;
 }
 code {
-  font-family: 'SF Mono', 'Fira Code', monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
-  background: var(--bg);
+  background: var(--color-secondary-background);
   border: 1px solid var(--border);
   border-radius: 4px;
   padding: 1px 5px;
@@ -212,7 +340,7 @@ code {
   color: var(--text);
   cursor: pointer;
 }
-.check-confirm input { margin-top: 3px; }
+.check-confirm input { margin-top: 3px; accent-color: var(--color-brand-primary); }
 
 /* Advanced (collapsible) sections. */
 .advanced-toggle { margin-top: 8px; }
@@ -224,7 +352,7 @@ code {
 .advanced-block {
   margin-top: 10px;
   padding: 12px;
-  background: var(--bg);
+  background: var(--color-secondary-background);
   border: 1px solid var(--border);
   border-radius: 6px;
   display: flex;
@@ -248,11 +376,12 @@ code {
   gap: 10px;
   padding: 12px;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-out);
 }
 .scope-option:hover { border-color: var(--primary); }
-.scope-option input { margin-top: 3px; }
+.scope-option input { margin-top: 3px; accent-color: var(--color-brand-primary); }
 .scope-option-body { display: flex; flex-direction: column; gap: 2px; }
 .scope-option-title { font-size: 13px; font-weight: 600; color: var(--text); }
 .scope-option-desc { font-size: 12px; color: var(--text-muted); }
@@ -327,7 +456,7 @@ code {
 
 .label { color: var(--text-muted); font-size: 13px; }
 .value { font-size: 14px; font-weight: 500; }
-.mono { font-family: 'SF Mono', 'Fira Code', monospace; font-size: 12px; }
+.mono { font-family: var(--font-mono); font-size: 12px; }
 .loading { color: var(--text-muted); font-size: 14px; }
 .error { color: var(--danger); font-size: 14px; }
 
@@ -339,12 +468,12 @@ code {
   border-radius: 999px;
   text-transform: uppercase;
   letter-spacing: 0.4px;
-  background: var(--border);
+  background: var(--color-secondary-background);
   color: var(--text-muted);
 }
-.badge.on { background: rgba(34, 197, 94, 0.15); color: var(--success); }
-.badge.off { background: rgba(139, 143, 163, 0.15); color: var(--text-muted); }
-.badge.pending { background: rgba(245, 158, 11, 0.15); color: var(--warn); }
+.badge.on { background: rgba(var(--color-success-rgb), 0.15); color: var(--success); }
+.badge.off { background: rgba(154, 160, 168, 0.15); color: var(--text-muted); }
+.badge.pending { background: rgba(var(--color-warn-rgb), 0.15); color: var(--warn); }
 
 /* Public URL row. */
 .url-row {
@@ -363,16 +492,17 @@ code {
 
 .btn-copy {
   flex-shrink: 0;
-  background: var(--border);
+  background: var(--color-secondary-background);
   color: var(--text);
-  border: none;
+  border: 1px solid var(--color-border-subtle);
   border-radius: 6px;
   padding: 6px 12px;
   font-size: 13px;
   cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
 }
-.btn-copy:hover { background: var(--btn-copy-hover-bg); }
-.btn-copy.copied { background: var(--success); color: var(--copied-text); }
+.btn-copy:hover { background: var(--btn-copy-hover-bg); border-color: var(--color-border-strong); }
+.btn-copy.copied { background: var(--success); color: var(--copied-text); border-color: var(--success); }
 
 /* QR code. */
 .qr-wrap {
@@ -397,19 +527,29 @@ code {
 .toggle-text { font-size: 14px; }
 
 .btn-toggle {
-  background: var(--primary);
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  background-color: var(--color-brand-primary-button);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0));
   color: #ffffff;
-  border: none;
-  border-radius: 6px;
-  padding: 8px 18px;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  border-radius: var(--radius-md);
+  padding: 0.72em 1.15em;
+  font-family: var(--font-sans);
   font-size: 14px;
-  font-weight: 500;
+  font-weight: 600;
+  line-height: 1;
   cursor: pointer;
+  transition: transform var(--dur-fast) var(--ease-out), box-shadow var(--dur) var(--ease-out), filter var(--dur-fast) var(--ease-out);
 }
-.btn-toggle:hover:not(:disabled) { background: var(--primary-hover); }
+.btn-toggle:hover:not(:disabled) { transform: translateY(-1px); box-shadow: var(--shadow-glow); filter: brightness(1.06); }
 .btn-toggle:disabled { opacity: 0.5; cursor: not-allowed; }
-.btn-toggle.danger { background: var(--danger); }
-.btn-toggle.danger:hover:not(:disabled) { background: var(--btn-danger-hover-bg); }
+.btn-toggle.danger {
+  color: var(--color-danger);
+  background-color: transparent;
+  background-image: none;
+  border-color: rgba(var(--color-accent-rgb), 0.4);
+}
+.btn-toggle.danger:hover:not(:disabled) { box-shadow: none; filter: none; background-color: rgba(var(--color-accent-rgb), 0.10); }
 
 .action-error {
   color: var(--danger);
@@ -440,18 +580,19 @@ code {
 }
 
 .field input {
-  background: var(--bg);
+  background: var(--color-secondary-background);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 8px 10px;
   font-size: 13px;
   color: var(--text);
-  font-family: 'SF Mono', 'Fira Code', monospace;
+  font-family: var(--font-mono);
 }
 .field input::placeholder { color: var(--text-muted); opacity: 0.6; }
 .field input:focus {
   outline: none;
   border-color: var(--primary);
+  box-shadow: 0 0 0 1px var(--primary);
 }
 
 .config-actions {
@@ -475,6 +616,10 @@ code {
 .propose-status.ok { color: var(--success); }
 .propose-status.warn { color: var(--warn); }
 
+::selection { background: rgba(var(--color-primary-rgb), 0.28); }
+
+@media (prefers-reduced-motion: reduce) { * { transition-duration: 0.001ms !important; } }
+
 /* Mobile tap targets — bump interactive controls to ≥44px on phones. */
 @media (max-width: 640px) {
   .btn-toggle,
@@ -490,6 +635,8 @@ code {
     padding: 14px 12px;
   }
   .app {
-    padding: 24px 16px;
+    padding: 40px 16px;
   }
+  .theme-toggle { top: 32px; right: 16px; }
+  .header { padding-right: 48px; }
 }
