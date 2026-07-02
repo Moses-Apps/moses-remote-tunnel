@@ -110,7 +110,7 @@ moses-tunnel/
 │       ├── service.yaml
 │       ├── pvc.yaml          # tsnet state volume (stable hostname)
 │       └── _helpers.tpl
-├── Dockerfile                # multi-stage Go build (golang:1.26-alpine)
+├── Dockerfile                # multi-stage Go build (golang:1.26.4-alpine)
 ├── go.mod                    # module github.com/moses-platform/moses-tunnel
 ├── main.go                   # control server + handlers
 ├── main_test.go

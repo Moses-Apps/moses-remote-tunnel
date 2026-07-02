@@ -9,7 +9,7 @@
 # Go 1.26: tailscale.com v1.98.x requires Go 1.26, so the builder image is
 # pinned to 1.26 (the fullstack-unified template used 1.25 — bumped here for
 # the tsnet dependency).
-FROM golang:1.26-alpine AS builder
+FROM golang:1.26.4-alpine AS builder
 WORKDIR /build
 # CHAT-s6qf3: optional Moses in-cluster package cache (Nexus). Empty = upstream default.
 ARG GOPROXY=""

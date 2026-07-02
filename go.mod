@@ -1,6 +1,6 @@
 module github.com/moses-platform/moses-tunnel
 
-go 1.26.3
+go 1.26.4
 
 require tailscale.com v1.98.2
 
