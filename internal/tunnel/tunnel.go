@@ -42,6 +42,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 )
@@ -393,7 +394,8 @@ func (m *Manager) Enable(ctx context.Context) error {
 		return err
 	}
 
-	srv := &http.Server{Handler: proxy}
+	// The Host guard is outermost for BOTH scopes: see withHostGuard.
+	srv := &http.Server{Handler: withHostGuard(proxy, publicURL)}
 	m.mu.Lock()
 	m.running = true
 	m.public = publicURL
@@ -651,7 +653,10 @@ func newScopedEdgeProxy(cfg Config) (http.Handler, error) {
 
 	log.Printf("tunnel: reverse proxy SCOPED to app %s (+ %v); all other paths are 404 at the connector", prefix, platformAPIAllowPrefixes)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if pathAllowedForApp(r.URL.Path, prefix) {
+		// Judge (and forward) the path the edge will act on: refuse anything
+		// that would normalise differently (dot segments, encoded slashes...).
+		if clean, ok := cleanScopedPath(r); ok && pathAllowedForApp(clean, prefix) {
+			r.URL.Path, r.URL.RawPath = clean, ""
 			proxy.ServeHTTP(w, r)
 			return
 		}
@@ -666,18 +671,78 @@ func newScopedEdgeProxy(cfg Config) (http.Handler, error) {
 // and without its trailing slash (so the bare /apps/<tenant>/<slug> redirect
 // target is reachable). Pure — no I/O — so it is trivially testable.
 func pathAllowedForApp(reqPath, appPrefix string) bool {
-	// The app's own subtree, e.g. /apps/acme/notes/ and everything under it,
-	// plus the bare /apps/acme/notes (the edge issues the trailing-slash
-	// redirect itself).
+	// The app's own subtree on a path-segment boundary: /apps/acme/notes and
+	// /apps/acme/notes/... but never /apps/acme/notes2.
 	bare := strings.TrimSuffix(appPrefix, "/")
-	if reqPath == bare || strings.HasPrefix(reqPath, appPrefix) {
+	if reqPath == bare || strings.HasPrefix(reqPath, bare+"/") {
 		return true
 	}
 	// The minimal platform-API subset a deployed app needs.
 	for _, p := range platformAPIAllowPrefixes {
-		if reqPath == p || strings.HasPrefix(reqPath, p) {
+		pb := strings.TrimSuffix(p, "/")
+		if reqPath == pb || strings.HasPrefix(reqPath, pb+"/") {
 			return true
 		}
 	}
 	return false
+}
+
+// cleanScopedPath returns the request path in the one form it may be forwarded
+// in, or false when the path is ambiguous. The edge normalises paths (dot
+// segments, //, encoded separators), so a raw prefix test can be escaped with
+// /apps/T/S/../../../ or %2e%2e. We refuse, rather than interpret, anything
+// that is not already in canonical form:
+//   - any percent-encoded dot, slash, backslash, percent or control octet
+//     (covers %2e %2f %5c %25 and double encoding) in the escaped path;
+//   - after decoding once: backslash, NUL/control characters, ';' parameters,
+//     empty segments ("//"), and segments that are dots only or end in '.'/' '
+//     ("." ".." "..." "foo.");
+//   - a path that differs from path.Clean of itself (ignoring a trailing "/").
+func cleanScopedPath(r *http.Request) (string, bool) {
+	if r.URL.IsAbs() || r.URL.Opaque != "" {
+		return "", false
+	}
+	esc := r.URL.EscapedPath()
+	for i := 0; i < len(esc); i++ {
+		if esc[i] != '%' {
+			continue
+		}
+		if i+2 >= len(esc) {
+			return "", false
+		}
+		oct := strings.ToLower(esc[i+1 : i+3])
+		switch oct {
+		case "2e", "2f", "5c", "25", "3b":
+			return "", false
+		}
+		if len(oct) == 2 && (oct[0] == '0' || oct[0] == '1' || oct == "7f") {
+			return "", false
+		}
+		i += 2
+	}
+	p := r.URL.Path
+	if p == "" || p[0] != '/' || strings.ContainsAny(p, "\\;") {
+		return "", false
+	}
+	for _, c := range p {
+		if c < 0x20 || c == 0x7f {
+			return "", false
+		}
+	}
+	segs := strings.Split(p[1:], "/")
+	for i, seg := range segs {
+		if seg == "" {
+			if i == len(segs)-1 { // trailing slash
+				continue
+			}
+			return "", false
+		}
+		if strings.Trim(seg, ".") == "" || strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+			return "", false
+		}
+	}
+	if c := path.Clean(p); c != strings.TrimSuffix(p, "/") && c != p {
+		return "", false
+	}
+	return p, true
 }

@@ -1,4 +1,39 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended"]
+  "description": "moses-tunnel pins: the go.mod `go` line and tailscale.com (gomod), and both Dockerfile base images (tag + digest). helm/values.yaml images are placeholders the Moses platform overrides at deploy time, so helm-values is deliberately not enabled.",
+  "extends": [
+    "config:recommended",
+    "docker:pinDigests",
+    ":semanticCommitTypeAll(chore)",
+    ":dependencyDashboard"
+  ],
+  "timezone": "Europe/Berlin",
+  "schedule": ["before 6am on monday"],
+  "labels": ["dependencies"],
+  "minimumReleaseAge": "7 days",
+  "prConcurrentLimit": 5,
+  "enabledManagers": ["gomod", "dockerfile", "github-actions"],
+  "postUpdateOptions": ["gomodTidy", "gomodUpdateImportPaths"],
+  "vulnerabilityAlerts": { "minimumReleaseAge": null, "labels": ["dependencies", "security"] },
+  "packageRules": [
+    {
+      "description": "The Go toolchain moves as one: go.mod `go` line, the golang builder image. A tailscale.com release usually raises the required Go version, so review them together.",
+      "matchDatasources": ["golang-version", "docker"],
+      "matchPackageNames": ["go", "golang"],
+      "groupName": "go toolchain"
+    },
+    {
+      "description": "tailscale.com carries the tunnel (tsnet, Funnel, node state handling): read its release notes; never automerge.",
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["tailscale.com"],
+      "automerge": false,
+      "labels": ["dependencies", "tunnel-core"]
+    },
+    {
+      "description": "Alpine runtime image: stay on a supported line (see the platform's base-image EOL table).",
+      "matchManagers": ["dockerfile"],
+      "matchPackageNames": ["alpine"],
+      "groupName": "alpine runtime"
+    }
+  ]
 }

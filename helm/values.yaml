@@ -35,6 +35,13 @@ tailscale:
   authKeySecretName: ""
   # authKeySecretKey — key within that Secret. Default "TS_AUTHKEY".
   authKeySecretKey: "TS_AUTHKEY"
+  # uploadLogs — false (default) sets TS_NO_LOGS_NO_SUPPORT=true so tsnet does
+  # not upload node logs to Tailscale. Set true to allow it (Tailscale support
+  # can then read this node's logs).
+  uploadLogs: false
+  # hostname — tailnet node name. Empty -> the connector derives
+  # "<app slug>-<tenant8>" (tsnet would otherwise call the node "server").
+  hostname: ""
   # stateDir — tsnet state directory; the PVC is mounted here.
   stateDir: "/var/lib/moses-tunnel/tsnet"
   # state persistent volume for the tsnet node identity.
@@ -83,6 +90,37 @@ exposure:
 # the deploy-time default layer.
 access:
   mode: "funnel"
+  # operatorRole — the app role (declared in moses-app.config.json access.roles,
+  # granted by a tenant admin under the app's menu -> Access -> App Roles) a
+  # person needs to start, stop or reconfigure the tunnel. Default closed. An
+  # EMPTY value lets every tenant member who can open the app control it: NOT
+  # recommended.
+  operatorRole: "operator"
+
+# Pod hardening — same shape and defaults as the default app templates
+# (tests/verify_helm_security.rb there): no API token, non-root uid/gid 1000
+# (the image's USER), no privilege escalation, drop ALL capabilities, seccomp
+# RuntimeDefault, read-only root filesystem. Writable paths: /tmp (emptyDir)
+# and the tsnet state PVC only.
+automountServiceAccountToken: false
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+  seccompProfile:
+    type: RuntimeDefault
+  readOnlyRootFilesystem: true
 
 # CHAT-t5d1u.6 — RollingUpdate note:
 # The connector keeps tunnel state in-memory and the tsnet node identity on

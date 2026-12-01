@@ -38,6 +38,8 @@ package tunnel
 
 import (
 	"context"
+	"fmt"
+	"log"
 	"net"
 	"strings"
 
@@ -62,10 +64,14 @@ func newServer(cfg Config, authKey string) *tsnet.Server {
 		stateDir = DefaultStateDir
 	}
 	return &tsnet.Server{
-		Hostname:  strings.TrimSpace(cfg.Hostname),
+		// Never empty: tsnet would name the node after the binary ("server").
+		Hostname:  EffectiveHostname(cfg),
 		AuthKey:   authKey,  // SECRET when set — consumed by tsnet, never logged
 		Dir:       stateDir, // persisted volume → stable node identity
 		Ephemeral: false,    // keep the node (and public hostname) stable
+		// tsnet prints the interactive login URL to the process log; keep it
+		// (and any key) out of the log stream — the panel shows it instead.
+		UserLogf: func(format string, a ...any) { log.Print(RedactLoginURLs(fmt.Sprintf(format, a...))) },
 	}
 }
 

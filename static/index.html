@@ -14,9 +14,6 @@
         data-chart-id="{{.ChartID}}"
         data-deployment-id="{{.DeploymentID}}"
         data-api-base="{{.APIBase}}">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css">
   <link rel="icon" href="favicon.svg">
   <!-- No-flash theme init: set data-theme before first paint. -->
@@ -69,12 +66,13 @@
           <canvas id="qr" width="200" height="200" aria-label="QR code for the connector URL"></canvas>
           <p class="qr-caption" id="qr-caption">Scan to open on a phone</p>
         </div>
-        <!-- CHAT-t5d1u.15: hostname auto-proposal status. The connector
-             proposes its hostname to Moses for tenant-admin approval. -->
+        <!-- Remote-access approval hint: names the hostname a Moses admin
+             has to approve (the panel cannot request it itself). -->
         <p class="propose-status" id="propose-status" role="status" aria-live="polite" hidden></p>
       </section>
 
       <!-- ═══ GUIDED SETUP — numbered steps ═══════════════════════════════ -->
+      <p class="note-text role-notice" id="role-notice" role="status" hidden></p>
       <section class="card setup-card" id="setup-card" hidden>
         <h2>Set up remote access</h2>
         <p class="note-text">

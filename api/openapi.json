@@ -2,8 +2,8 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Moses Tunnel Connector API",
-    "version": "1.0.0",
-    "description": "Control API for the Moses Tunnel connector. The connector provides remote access to a desktop Moses install through an embedded Tailscale node, in one of two access modes: \"funnel\" (public — Tailscale Funnel, reachable from the public internet) or \"tailnet\" (private — reachable only from the user's own Tailscale network). These endpoints inspect and toggle the connector; the Tailscale auth key is never returned by any of them."
+    "version": "1.1.0",
+    "description": "Read-only status API for the Moses Tunnel connector, which provides remote access to a Moses install through an embedded Tailscale node. Only harmless reads are published here, so agents see them as App Tools. Opening, closing or reconfiguring remote access, and the Tailscale login link, are operated by a person in the connector's control panel and are deliberately NOT listed (the connector also refuses agent-marked calls to them). The Tailscale auth key is never returned."
   },
   "paths": {
     "/health": {
@@ -18,8 +18,12 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "status": { "type": "string" },
-                    "service": { "type": "string" }
+                    "status": {
+                      "type": "string"
+                    },
+                    "service": {
+                      "type": "string"
+                    }
                   }
                 }
               }
@@ -41,25 +45,47 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "app": { "type": "string" },
-                    "version": { "type": "string" },
-                    "uptime": { "type": "string" },
-                    "tunnel": { "$ref": "#/components/schemas/TunnelState" },
-                    "config": { "$ref": "#/components/schemas/RuntimeConfigView" },
+                    "app": {
+                      "type": "string"
+                    },
+                    "version": {
+                      "type": "string"
+                    },
+                    "uptime": {
+                      "type": "string"
+                    },
+                    "tunnel": {
+                      "$ref": "#/components/schemas/TunnelState"
+                    },
+                    "config": {
+                      "$ref": "#/components/schemas/RuntimeConfigView"
+                    },
                     "moses": {
                       "type": "object",
                       "properties": {
-                        "user_id": { "type": "string" },
-                        "chart_id": { "type": "string" },
-                        "request_id": { "type": "string" }
+                        "user_id": {
+                          "type": "string"
+                        },
+                        "chart_id": {
+                          "type": "string"
+                        },
+                        "request_id": {
+                          "type": "string"
+                        }
                       }
                     },
                     "env": {
                       "type": "object",
                       "properties": {
-                        "port": { "type": "string" },
-                        "base_url": { "type": "string" },
-                        "moses_base_path": { "type": "string" }
+                        "port": {
+                          "type": "string"
+                        },
+                        "base_url": {
+                          "type": "string"
+                        },
+                        "moses_base_path": {
+                          "type": "string"
+                        }
                       }
                     }
                   }
@@ -71,324 +97,9 @@
             "description": "Tenant mismatch",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/tunnel/config": {
-      "get": {
-        "operationId": "getTunnelConfig",
-        "summary": "Get the connector runtime configuration",
-        "description": "Returns the secret-free runtime-configuration view: booleans authKeyConfigured / edgeURLConfigured, the resolved edgeURL and hostname. The Tailscale auth key is NEVER returned.",
-        "responses": {
-          "200": {
-            "description": "Runtime configuration view",
-            "content": {
-              "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "config": { "$ref": "#/components/schemas/RuntimeConfigView" },
-                    "tunnel": { "$ref": "#/components/schemas/TunnelState" }
-                  }
+                  "$ref": "#/components/schemas/Error"
                 }
-              }
-            }
-          },
-          "403": {
-            "description": "Tenant mismatch",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "operationId": "setTunnelConfig",
-        "summary": "Configure the connector at runtime",
-        "description": "Persists the connector's runtime configuration so a deployed connector can be (re)configured from its control panel without a Helm redeploy. The body is merged: only the fields supplied are updated; absent fields keep their persisted value. The persisted config is stored mode 0600 on the connector's own volume and the auth key is never echoed back. Validates that edgeURL, when supplied, is an absolute URL.",
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": { "$ref": "#/components/schemas/RuntimeConfigRequest" }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Configuration persisted; returns the secret-free view",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "config": { "$ref": "#/components/schemas/RuntimeConfigView" },
-                    "tunnel": { "$ref": "#/components/schemas/TunnelState" }
-                  }
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Invalid request body (malformed JSON or non-absolute edgeURL)",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          },
-          "403": {
-            "description": "Tenant mismatch",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          },
-          "405": {
-            "description": "Method not allowed",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          },
-          "500": {
-            "description": "Configuration could not be persisted",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/tunnel/edge-detect": {
-      "get": {
-        "operationId": "detectEdge",
-        "summary": "Auto-detect the in-cluster Moses edge URL",
-        "description": "Resolves the in-cluster Moses edge URL so the guided config UX does not have to ask the user for it. A platform-injected MOSES_EDGE_URL env value wins; otherwise the connector probes well-known gateway / ingress service DNS names. When nothing is detected the panel falls back to the Advanced manual edge-URL field.",
-        "responses": {
-          "200": {
-            "description": "Edge detection result",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "detected": { "type": "boolean", "description": "Whether an edge URL was resolved." },
-                    "source": { "type": "string", "description": "How it was resolved: \"env\", \"probe\", or empty when undetected." },
-                    "edgeURL": { "type": "string", "description": "The detected absolute edge URL (empty when undetected)." },
-                    "label": { "type": "string", "description": "Human-readable label for the detected edge." }
-                  }
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Tenant mismatch",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          },
-          "405": {
-            "description": "Method not allowed",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/tunnel/auth/start": {
-      "post": {
-        "operationId": "startTunnelAuth",
-        "summary": "Begin interactive Tailscale login",
-        "description": "Starts Tailscale's INTERACTIVE login: the connector brings up a tsnet node with no pre-set auth key and the response carries a login URL (https://login.tailscale.com/...). The user opens that URL once to authorize the node in their Tailscale account — no auth key to generate or paste. tsnet persists the node creds on the connector's volume, so the authorization survives pod restarts. Poll GET /api/v1/tunnel/auth/status until the node is authenticated, then enable the tunnel.",
-        "responses": {
-          "200": {
-            "description": "Interactive login started; returns the auth state",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "auth": { "$ref": "#/components/schemas/AuthState" }
-                  }
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Tenant mismatch",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          },
-          "405": {
-            "description": "Method not allowed",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          },
-          "500": {
-            "description": "Interactive login could not be started",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          },
-          "501": {
-            "description": "Interactive auth is not supported by this connector build",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/tunnel/auth/status": {
-      "get": {
-        "operationId": "getTunnelAuthStatus",
-        "summary": "Poll the interactive-login state",
-        "description": "Reports the in-progress interactive Tailscale login: the login URL and whether the user has finished authorizing the node yet. The login URL is NOT a secret. Returns a zero auth state when no interactive login is active.",
-        "responses": {
-          "200": {
-            "description": "Interactive-login state",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "auth": { "$ref": "#/components/schemas/AuthState" }
-                  }
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Tenant mismatch",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          },
-          "405": {
-            "description": "Method not allowed",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/tunnel/enable": {
-      "post": {
-        "operationId": "enableTunnel",
-        "summary": "Enable remote access",
-        "description": "Starts the connector's tsnet listener and the reverse proxy to the in-cluster Moses edge. Idempotent. The accessMode runtime-config field governs WHERE it is reachable: \"funnel\" (default) opens a Tailscale Funnel listener on the public internet; \"tailnet\" opens a tailnet-only TLS listener reachable solely from the user's own Tailscale network. The exposureScope field independently governs HOW MUCH is reachable: \"platform\" (default) exposes the ENTIRE Moses platform; \"app\" exposes only the one designated deployed app (plus the minimal platform-API subset it needs).",
-        "responses": {
-          "200": {
-            "description": "Tunnel enabled (or already running)",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "tunnel": { "$ref": "#/components/schemas/TunnelState" }
-                  }
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Tenant mismatch",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          },
-          "405": {
-            "description": "Method not allowed",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          },
-          "500": {
-            "description": "Tunnel could not be enabled (e.g. not configured)",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/tunnel/disable": {
-      "post": {
-        "operationId": "disableTunnel",
-        "summary": "Disable remote access",
-        "description": "Stops the connector's tsnet listener (Funnel or tailnet-only) and the reverse proxy. Idempotent. State is in-memory only.",
-        "responses": {
-          "200": {
-            "description": "Tunnel disabled (or already stopped)",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "tunnel": { "$ref": "#/components/schemas/TunnelState" }
-                  }
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Tenant mismatch",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          },
-          "405": {
-            "description": "Method not allowed",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
-              }
-            }
-          },
-          "500": {
-            "description": "Tunnel could not be disabled",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
               }
             }
           }
@@ -424,7 +135,10 @@
           },
           "exposureScope": {
             "type": "string",
-            "enum": ["platform", "app"],
+            "enum": [
+              "platform",
+              "app"
+            ],
             "description": "Exposure scope the running tunnel was started with."
           },
           "appPathPrefix": {
@@ -433,30 +147,11 @@
           },
           "accessMode": {
             "type": "string",
-            "enum": ["funnel", "tailnet"],
+            "enum": [
+              "funnel",
+              "tailnet"
+            ],
             "description": "Access mode the running connector was started with: \"funnel\" (public internet) or \"tailnet\" (the user's Tailscale network only)."
-          }
-        }
-      },
-      "AuthState": {
-        "type": "object",
-        "description": "Secret-free snapshot of an in-progress interactive Tailscale login. Carries the login URL (NOT a secret — a one-time account-scoped link) but never the auth key.",
-        "properties": {
-          "inProgress": {
-            "type": "boolean",
-            "description": "Whether an interactive login has been started and the node is not yet authenticated."
-          },
-          "authURL": {
-            "type": "string",
-            "description": "The https://login.tailscale.com/... URL the user opens to authorize the node. Empty until tsnet has produced one."
-          },
-          "backendState": {
-            "type": "string",
-            "description": "tsnet ipn backend state (NeedsLogin, Starting, Running, ...)."
-          },
-          "authenticated": {
-            "type": "boolean",
-            "description": "Whether the node has completed login — the user has finished the browser authorization."
           }
         }
       },
@@ -482,7 +177,10 @@
           },
           "exposureScope": {
             "type": "string",
-            "enum": ["platform", "app"],
+            "enum": [
+              "platform",
+              "app"
+            ],
             "description": "Resolved exposure scope: \"platform\" forwards the whole platform, \"app\" forwards only one designated deployed app."
           },
           "appPathPrefix": {
@@ -491,49 +189,26 @@
           },
           "accessMode": {
             "type": "string",
-            "enum": ["funnel", "tailnet"],
+            "enum": [
+              "funnel",
+              "tailnet"
+            ],
             "description": "Resolved access mode: \"funnel\" exposes the connector on the public internet via Tailscale Funnel; \"tailnet\" keeps it on the user's Tailscale network only."
-          }
-        }
-      },
-      "RuntimeConfigRequest": {
-        "type": "object",
-        "description": "Partial runtime configuration. The request is merged into the persisted config — only the fields present are updated. The auth key is write-only: it is accepted but never returned by any endpoint.",
-        "properties": {
-          "tsAuthKey": {
-            "type": "string",
-            "description": "Tailscale auth key. SECRET — write-only. Omit (or send blank) to keep the current key."
-          },
-          "edgeURL": {
-            "type": "string",
-            "description": "Absolute URL of the in-cluster Moses edge. Injected automatically as MOSES_EDGE_URL when deployed by Moses; set manually only for standalone installs."
-          },
-          "hostname": {
-            "type": "string",
-            "description": "Optional desired tailnet node hostname. An explicit empty string lets tsnet pick."
-          },
-          "exposureScope": {
-            "type": "string",
-            "enum": ["platform", "app"],
-            "description": "Exposure scope: \"platform\" (default) forwards the whole platform; \"app\" forwards only the one app designated by appPathPrefix. An unrecognised value is rejected with 400."
-          },
-          "appPathPrefix": {
-            "type": "string",
-            "description": "The /apps/<tenant>/<slug>/ path of the app to expose under \"app\" scope. Required (and must be an /apps/ path) when exposureScope is \"app\"."
-          },
-          "accessMode": {
-            "type": "string",
-            "enum": ["funnel", "tailnet"],
-            "description": "Access mode: \"funnel\" (default) exposes the connector on the public internet via Tailscale Funnel; \"tailnet\" keeps it private — reachable only from the user's own Tailscale network. Orthogonal to exposureScope. An unrecognised value is rejected with 400."
           }
         }
       },
       "Error": {
         "type": "object",
         "properties": {
-          "error": { "type": "string" },
-          "code": { "type": "string" },
-          "detail": { "type": "string" }
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          }
         }
       }
     }

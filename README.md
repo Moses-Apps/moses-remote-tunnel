@@ -49,6 +49,39 @@ Either way traffic still flows **through the Moses edge**: the gateway ForwardAu
 
 Set up your **AI-provider OAuth** (Claude, Codex, Gemini, …) from the **local install**, not over the tunnel — provider login flows expect a loopback redirect.
 
+## Compatibility
+
+Release **1.1.0** is written against the current Moses platform and needs:
+
+- **App model:** `templateApiVersion: moses-manager.eu/v1`; the pod gets its wiring as `.Values.env` / `.Values.globalEnv` (both are consumed, every name rendered once) and serves under `MOSES_BASE_PATH`.
+- **Apps origin:** the panel is embedded in a sandboxed iframe on the separate apps origin. Every request is built from `<base href>`; no third-party origins (fonts and the QR generator are local); no reliance on `window.top`, Moses cookies or the Moses CSRF token. Because of that origin split the panel **cannot request remote-access approval itself**: it shows the hostname an admin must add and approve under *Remote Access* in Moses. (TODO: switch to the platform's app-side approval request once it exists.)
+- **Gateway identity headers** (`X-Moses-User-ID`, `X-Moses-Tenant-ID`, `X-Moses-App-Role`) on every authenticated browser request, and the `X-Moses-*` family stripped from browser traffic — see *Who may call what* above. A platform without them locks the operator routes out; `MOSES_TUNNEL_REQUIRE_GATEWAY_IDENTITY=false` restores the old behaviour.
+- **Pod hardening:** non-root uid/gid 1000, no privilege escalation, `drop: [ALL]`, seccomp `RuntimeDefault`, read-only root filesystem, no ServiceAccount token. Writable: `/tmp` (emptyDir) and the tsnet state PVC.
+- **Storage:** a ReadWriteOnce PVC (default 100Mi, default StorageClass) with `helm.sh/resource-policy: keep` so the node key survives uninstall/redeploy.
+- **Network (tsnet):** egress to DNS and HTTPS (443) to Tailscale's control plane and DERP relays; UDP (STUN 3478, direct WireGuard) is optional — without it traffic uses DERP over 443. Egress to the Moses edge service named by `MOSES_EDGE_URL`.
+- **Toolchain:** Go 1.27.4, `tailscale.com` v1.106.1; runtime image `alpine:3.24.4`.
+
+### Known limitations of 1.1.0 (read before enabling remote access)
+
+- **(a) The public name returns "not found" until an admin approves it.** The Moses edge only routes hostnames on its remote-access allowlist. After the tunnel is up, an admin has to add the `*.ts.net` hostname shown in the panel under **Remote Access** in Moses (`RemoteAccessPanel.tsx`, tenant admin) and approve it. Without that, requests for the public name get a 404 from the edge, by design.
+- **(b) The panel cannot request that approval automatically yet.** Apps run on a separate origin without a Moses session, so the panel only shows the hostname to add. An app-side request needs a platform route that does not exist yet.
+- **(c) Pods in the same project namespace can forge the gateway's identity headers** (`X-Moses-User-ID`, `X-Moses-Tenant-ID`) and call the control API directly until the platform restricts pod-to-pod access to apps or gives apps a way to verify the gateway. This is a known platform-side gap; the app cannot close it.
+- **Control fails closed (operator role).** By default (`MOSES_TUNNEL_OPERATOR_ROLE=operator`, chart `access.operatorRole`) nobody can start, stop or reconfigure the tunnel, or read the login link, until a tenant admin grants the `operator` app role (declared in `moses-app.config.json`) under the app's menu → Access → App Roles. A signed-in person without it sees the status and a plain notice; the control routes answer 403 with the same reason. Setting the value to **empty** lets every tenant member who can open the app control the tunnel — **not recommended**.
+- **(d) Delete the old `server`, `server-1` ... nodes in the Tailscale admin console.** The node is now named `<app slug>-<tenant8>` and the old URLs do not return.
+- **Logs:** the chart sets `TS_NO_LOGS_NO_SUPPORT=true`, so tsnet uploads no node logs to Tailscale. Set `tailscale.uploadLogs: true` to opt out of that.
+- **Path scope:** in `app` scope the connector refuses paths with dot segments, encoded slashes/dots/backslashes, `;`, `//`, control characters or double encoding (404) and forwards only the cleaned path, on a path-segment boundary.
+- **Host:** the funnel handler accepts only the node's exact public name (optionally `:443`), rejects absolute-form targets and a foreign TLS SNI with 421, forwards that bare name as `Host`, and drops client headers whose name contains `_`, restricts client `Connection` tokens to `upgrade`/`keep-alive`/`close` (WebSockets keep working), refuses paths that are not valid UTF-8 (e.g. `%c0%ae`), drops client `X-Forwarded-*`, `Forwarded`, `X-Original-*`, `X-Envoy-*` and `X-Moses-*` headers (it sets `X-Forwarded-Proto` itself).
+
+### What changed in 1.1.0
+
+- **Security (Host pinning):** the reverse proxy now forwards only requests whose `Host` is the node's own `<node>.<tailnet>.ts.net` name; any other Host gets `421` and never reaches the Moses edge (Funnel routes by SNI, the Host header is client-chosen, so before this an internet client could send the platform's own Host and bypass the approved-hostname allowlist, which the edge enforces only by Host matching). Client `X-Forwarded-Host`/`Forwarded` are dropped; the Host header itself is still passed through unchanged for the platform's Origin==Host CSRF check.
+- **Security:** agents can no longer open, close or reconfigure remote access, or read the Tailscale login link (OpenAPI trimmed to read-only; operator routes refuse agent-marked calls; gateway identity required on a deployed pod; optional role). The login link is no longer written to the pod log. API responses are `no-store`.
+- **Stable node:** the node is named `<app slug>-<tenant8>` instead of `server`; the state PVC is kept on uninstall; the boot log says whether a node identity was found.
+- **Panel:** no Google Fonts request; truthful approval hint instead of a silent failed proposal.
+- **Chart:** hardened pod/container security contexts, `/tmp` emptyDir, `tailscale.hostname`.
+- **Dependencies:** `tailscale.com` 1.98.2 → 1.106.1, Go 1.26.4 → 1.27.4, alpine 3.21 (end of life) → 3.24.4, images pinned by digest; `renovate.json` covers go.mod and both Dockerfile images.
+- If you earlier registered nodes called `server`, `server-1` … remove the stale ones in the Tailscale admin console; the new node name is different and the old URL will not return.
+
 ## Guided setup
 
 The control panel walks you through four numbered steps and automates everything it can:
@@ -139,20 +172,22 @@ moses-tunnel/
 
 ## Control endpoints
 
-All registered under `MOSES_BASE_PATH` (collapses to the bare path for standalone deploys). The mutating endpoints honour the tenant cross-check (`enforceTenantMatch`).
+All registered under `MOSES_BASE_PATH` (collapses to the bare path for standalone deploys).
+
+**Who may call what.** Routes marked *operator* are refused for any request carrying an agent / App Tools marker header (`X-Moses-MCP-Source`, `X-Moses-Tool-ID`, `X-Moses-API-Key-ID`, `X-Moses-Gateway-Auth`, `X-Moses-Roles` — the app gateway strips these from browser traffic) with `403 agent_forbidden`. On a deployed pod (`MOSES_DEPLOYED=1`) they also need the gateway-delivered `X-Moses-User-ID` (a UUID) and `X-Moses-Tenant-ID` (matching this app's tenant), else `401`/`403` (fail closed). If `MOSES_TUNNEL_OPERATOR_ROLE` is set, `X-Moses-App-Role` must equal it. Only `GET /health` and `GET /api/v1/status` are in `api/openapi.json`, so agents get read-only App Tools and cannot see, let alone call, the control operations.
 
 | Method | Path | Description |
 |---|---|---|
 | `GET`  | `/api/v1/status` | Connector uptime + a secret-free tunnel snapshot `{ enabled, running, publicURL, provider, tailnet, exposureScope, appPathPrefix, accessMode }` + the secret-free runtime-config view. |
 | `GET`  | `/api/v1/tunnel/config` | Secret-free runtime-config view: `{ authKeyConfigured, edgeURLConfigured, edgeURL, hostname, exposureScope, appPathPrefix, accessMode }`. Never the auth key. |
-| `POST` | `/api/v1/tunnel/config` | Persist runtime config — JSON `{ tsAuthKey?, edgeURL?, hostname?, exposureScope?, appPathPrefix?, accessMode? }`, merged. Reconfigures the connector with no redeploy. `app` scope requires an `/apps/...` `appPathPrefix`; `accessMode` must be `funnel` or `tailnet`. |
-| `GET`  | `/api/v1/tunnel/edge-detect` | Auto-detect the in-cluster Moses edge URL — `{ detected, source, edgeURL, label }`. |
-| `POST` | `/api/v1/tunnel/auth/start` | Begin interactive Tailscale login; returns the login URL. |
-| `GET`  | `/api/v1/tunnel/auth/status` | Poll the interactive-login state — `{ inProgress, authURL, backendState, authenticated }`. |
-| `POST` | `/api/v1/tunnel/enable` | Start the tsnet listener (Funnel or tailnet-only, per `accessMode`) + reverse proxy. Idempotent. Persists `enabled: true`. |
-| `POST` | `/api/v1/tunnel/disable` | Stop them. Persists `enabled: false`. Idempotent. |
+| `POST` | `/api/v1/tunnel/config` *(operator)* | Persist runtime config — JSON `{ tsAuthKey?, edgeURL?, hostname?, exposureScope?, appPathPrefix?, accessMode? }`, merged. Reconfigures the connector with no redeploy. `app` scope requires an `/apps/...` `appPathPrefix`; `accessMode` must be `funnel` or `tailnet`. |
+| `GET`  | `/api/v1/tunnel/edge-detect` *(operator)* | Auto-detect the in-cluster Moses edge URL — `{ detected, source, edgeURL, label }`. |
+| `POST` | `/api/v1/tunnel/auth/start` *(operator)* | Begin interactive Tailscale login; returns the login URL. |
+| `GET`  | `/api/v1/tunnel/auth/status` *(operator; carries the login link)* | Poll the interactive-login state — `{ inProgress, authURL, backendState, authenticated }`. |
+| `POST` | `/api/v1/tunnel/enable` *(operator)* | Start the tsnet listener (Funnel or tailnet-only, per `accessMode`) + reverse proxy. Idempotent. Persists `enabled: true`. |
+| `POST` | `/api/v1/tunnel/disable` *(operator)* | Stop them. Persists `enabled: false`. Idempotent. |
 | `GET`  | `/health` | Kubernetes / kubelet probe. |
-| `GET`  | `/api/openapi.json` | OpenAPI spec (platform discovery hook). |
+| `GET`  | `/api/openapi.json` | OpenAPI spec (platform discovery hook) — read-only operations only. |
 
 ## Environment variables
 
@@ -162,7 +197,7 @@ All of `TS_AUTHKEY` / `MOSES_EDGE_URL` / `TS_HOSTNAME` are the **deploy-time fal
 |---|---|
 | `TS_AUTHKEY` | **Secret.** Tailscale auth key used by `tsnet` to join the tailnet. Never logged or echoed. Overridable at runtime by the persisted config. |
 | `TS_STATE_DIR` | tsnet state directory. Default `/var/lib/moses-tunnel/tsnet`. **Must be a persisted volume** — it holds both the tsnet node keys and the `runtime-config.json` file, so a stable public hostname *and* the runtime config survive restarts. |
-| `TS_HOSTNAME` | Optional desired tailnet node name (the left-most label of the public URL). Overridable at runtime. |
+| `TS_HOSTNAME` | Optional desired tailnet node name (the left-most label of the public URL). Overridable at runtime. When unset the connector uses `<app slug>-<tenant8>` (tsnet would otherwise name the node after the binary: `server`, `server-1`, …). The chart sets it from `tailscale.hostname`. |
 | `MOSES_EDGE_URL` | Absolute URL of the in-cluster Moses edge (Gateway / ingress controller — the service that owns the `/apps` route). Overridable at runtime. When empty the connector **auto-detects** it (probes well-known gateway/ingress DNS). Required (from either layer or the probe) to enable the tunnel. |
 | `MOSES_TUNNEL_SCOPE` | Deploy-time default exposure scope: `platform` (default) or `app`. Overridable at runtime. |
 | `MOSES_TUNNEL_APP_PATH` | Deploy-time default `/apps/<tenant>/<slug>/` prefix for `app` scope. Overridable at runtime. |
@@ -170,6 +205,8 @@ All of `TS_AUTHKEY` / `MOSES_EDGE_URL` / `TS_HOSTNAME` are the **deploy-time fal
 | `MOSES_TUNNEL_AUTOSTART` | When truthy *and* the tunnel is configured, the connector brings remote access up on boot (in the configured access mode). The connector ALSO resumes on boot when the persisted config records `enabled: true`. Default `false`. |
 | `MOSES_BASE_PATH` | Sub-path prefix; mounts every route under it. |
 | `MOSES_TENANT_ID` | Required on a deployed pod (CHAT-pxeo.12). Deploy-pinned self-identity. |
+| `MOSES_TUNNEL_OPERATOR_ROLE` | App role required to operate the tunnel. Default `operator` on a deployed pod (fails closed). Explicitly empty = any tenant member (not recommended). |
+| `MOSES_TUNNEL_REQUIRE_GATEWAY_IDENTITY` | Default `true` on a deployed pod: operator routes need the gateway identity headers. `false` is an escape hatch only. |
 | `MOSES_STRICT_TENANT_CHECK` | Default `true`. A mismatched `X-Moses-Tenant-ID` → 403 on mutating + diagnostic endpoints. |
 | `MOSES_EMBEDDING_FRAMING` / `…_ALLOWED_ANCESTORS` / `…_REPORT_URI` | CSP `frame-ancestors` policy. |
 | `MOSES_CHART_ID` / `MOSES_DEPLOYMENT_ID` / `MOSES_API_BASE` | Rendered into the BLF-J browser-logger `<meta>` tag. |
