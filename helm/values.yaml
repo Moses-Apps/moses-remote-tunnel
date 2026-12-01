@@ -90,6 +90,12 @@ exposure:
 # the deploy-time default layer.
 access:
   mode: "funnel"
+  # operatorRole — the app role (declared in moses-app.config.json access.roles,
+  # granted by a tenant admin under the app's menu -> Access -> App Roles) a
+  # person needs to start, stop or reconfigure the tunnel. Default closed. An
+  # EMPTY value lets every tenant member who can open the app control it: NOT
+  # recommended.
+  operatorRole: "operator"
 
 # Pod hardening — same shape and defaults as the default app templates
 # (tests/verify_helm_security.rb there): no API token, non-root uid/gid 1000

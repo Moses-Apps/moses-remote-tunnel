@@ -493,6 +493,7 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 		"tunnel":  tunnelSnapshot(),
 		"config":  runtimeConfigView(),
 		"moses":   mc,
+		"viewer":  viewerView(r),
 		"env": map[string]string{
 			"port":            os.Getenv("PORT"),
 			"base_url":        os.Getenv("BASE_URL"),
@@ -934,4 +935,15 @@ func writeTunnelError(w http.ResponseWriter, status int, msg string) {
 		"code":   "E_TUNNEL_ERROR",
 		"detail": msg,
 	})
+}
+
+// viewerView tells the panel whether this viewer may operate the tunnel and why
+// not, so it can show controls disabled with a plain reason (status stays readable).
+func viewerView(r *http.Request) map[string]interface{} {
+	_, _, msg, ok := operatorRefusal(r)
+	v := map[string]interface{}{"canOperate": ok, "requiredRole": operatorRole()}
+	if !ok {
+		v["reason"] = msg
+	}
+	return v
 }

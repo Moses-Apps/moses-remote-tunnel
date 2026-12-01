@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -92,6 +93,7 @@ func TestOperatorRoutes_RefuseAgentCalls(t *testing.T) {
 func TestOperatorRoutes_DeployedRequireGatewayIdentity(t *testing.T) {
 	t.Setenv("MOSES_DEPLOYED", "1")
 	t.Setenv("MOSES_STRICT_TENANT_CHECK", "true")
+	t.Setenv("MOSES_TUNNEL_OPERATOR_ROLE", "") // explicit opt-out: identity checks only
 	useStubManager(t)
 	self := config.SelfTenantID()
 	user := "11111111-1111-4111-8111-111111111111"
@@ -194,5 +196,62 @@ func TestStatus_NeverContainsAuthURL(t *testing.T) {
 	rec := serveControl(t, http.MethodGet, "/api/v1/status", nil)
 	if strings.Contains(strings.ToLower(rec.Body.String()), "authurl") {
 		t.Errorf("status JSON mentions authURL: %s", rec.Body.String())
+	}
+}
+
+const wantRoleReason = "'operator' role"
+
+// Control FAILS CLOSED: on a deployed pod, with the role variable unset, nobody
+// operates the tunnel until a tenant admin grants the operator app role.
+func TestOperatorRole_DefaultsClosedOnDeployedPod(t *testing.T) {
+	t.Setenv("MOSES_DEPLOYED", "1")
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "true")
+	os.Unsetenv("MOSES_TUNNEL_OPERATOR_ROLE")
+	useStubManager(t)
+	self := config.SelfTenantID()
+	viewer := map[string]string{"X-Moses-User-ID": "11111111-1111-4111-8111-111111111111", "X-Moses-Tenant-ID": self, "X-Moses-App-Role": "none"}
+	for _, rt := range operatorRoutes {
+		rec := serveControl(t, rt.method, rt.path, viewer)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), wantRoleReason) || !strings.Contains(rec.Body.String(), "App Roles") {
+			t.Errorf("%s %s without role: %d %s; want 403 naming the operator role and App Roles", rt.method, rt.path, rec.Code, rec.Body.String())
+		}
+	}
+	// Read-only status stays visible and tells the panel why controls are off.
+	rec := serveControl(t, http.MethodGet, "/api/v1/status", viewer)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"canOperate":false`) || !strings.Contains(rec.Body.String(), `"requiredRole":"operator"`) {
+		t.Errorf("status without role: %d %s", rec.Code, rec.Body.String())
+	}
+	// With the role: allowed (and canOperate true).
+	viewer["X-Moses-App-Role"] = "operator"
+	if rec := serveControl(t, http.MethodPost, "/api/v1/tunnel/disable", viewer); rec.Code != http.StatusOK {
+		t.Errorf("with role: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := serveControl(t, http.MethodGet, "/api/v1/status", viewer); !strings.Contains(rec.Body.String(), `"canOperate":true`) {
+		t.Errorf("status with role: %s", rec.Body.String())
+	}
+}
+
+// An explicit empty value is the (not recommended) opt-out.
+func TestOperatorRole_ExplicitEmptyOpensToTenantMembers(t *testing.T) {
+	t.Setenv("MOSES_DEPLOYED", "1")
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "true")
+	t.Setenv("MOSES_TUNNEL_OPERATOR_ROLE", "")
+	useStubManager(t)
+	v := map[string]string{"X-Moses-User-ID": "11111111-1111-4111-8111-111111111111", "X-Moses-Tenant-ID": config.SelfTenantID()}
+	if rec := serveControl(t, http.MethodPost, "/api/v1/tunnel/disable", v); rec.Code != http.StatusOK {
+		t.Errorf("opt-out: %d", rec.Code)
+	}
+}
+
+// The panel says plainly why controls are unavailable.
+func TestStatic_PanelExplainsMissingOperatorRole(t *testing.T) {
+	js, html := readStatic(t, "app.js"), readStatic(t, "index.html")
+	if !strings.Contains(js, "canOperate") || !strings.Contains(html, "role-notice") {
+		t.Errorf("panel must read status.canOperate and render #role-notice")
+	}
+	for _, want := range []string{"You can see the tunnel", "' role for this app", "operator", "Access", "App Roles"} {
+		if !strings.Contains(js+html, want) {
+			t.Errorf("panel text missing %q", want)
+		}
 	}
 }

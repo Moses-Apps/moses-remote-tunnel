@@ -190,3 +190,78 @@ func newLocalServer(t *testing.T, h http.Handler) string {
 	t.Cleanup(func() { _ = srv.Close() })
 	return "http://" + ln.Addr().String()
 }
+
+// Header names containing '_' are a classic identity-header smuggling route
+// (many backends fold "X_Moses_User_ID" into "X-Moses-User-ID").
+func TestHostGuard_DropsUnderscoreHeaders(t *testing.T) {
+	addr, rec := startGuarded(t, Config{ExposureScope: ScopePlatform})
+	if code := rawStatus(t, addr, "/", "X_Moses_User_ID: 1\r\nX_Forwarded_Host: localhost\r\nFoo_Bar: x\r\n", guardNode); code != 200 {
+		t.Fatalf("status %d", code)
+	}
+	for k := range rec.last().Header {
+		if strings.Contains(k, "_") {
+			t.Errorf("underscore header reached the edge: %s", k)
+		}
+	}
+}
+
+// A client must not be able to make the reverse proxy drop the connector's own
+// X-Forwarded-Proto by naming it in Connection.
+func TestHostGuard_ClientConnectionTokensCannotDropConnectorHeaders(t *testing.T) {
+	addr, rec := startGuarded(t, Config{ExposureScope: ScopePlatform})
+	if code := rawStatus(t, addr, "/", "Connection: X-Forwarded-Proto, X-Forwarded-For, Host\r\n", guardNode); code != 200 {
+		t.Fatalf("status %d", code)
+	}
+	if got := rec.last().Header.Get("X-Forwarded-Proto"); got != "https" {
+		t.Errorf("X-Forwarded-Proto = %q, want https", got)
+	}
+	if rec.last().Header.Get("X-Forwarded-For") == "" {
+		t.Errorf("X-Forwarded-For was dropped via Connection")
+	}
+}
+
+// WebSocket upgrades (the Moses chat socket) must keep working.
+func TestHostGuard_WebSocketUpgradeStillWorks(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			http.Error(w, "no upgrade", 400)
+			return
+		}
+		c, _, _ := w.(http.Hijacker).Hijack()
+		_, _ = io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		c.Close()
+	})}
+	go edge.Serve(ln)
+	t.Cleanup(func() { _ = edge.Close() })
+	fake := &fakeFunneler{publicURL: "https://" + guardNode, tailnet: "tailfoo.ts.net"}
+	m := NewManager(Config{AuthKey: "tskey-fake", StateDir: t.TempDir(), EdgeURL: "http://" + ln.Addr().String()}).WithFunneler(func() Funneler { return fake })
+	if err := m.Enable(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Disable(context.Background()) })
+	addr := waitForAddr(t, fake)
+	code := rawStatus(t, addr, "/api/v1/ai/ws", "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", guardNode)
+	if code != http.StatusSwitchingProtocols {
+		t.Errorf("websocket upgrade status %d, want 101", code)
+	}
+}
+
+// Overlong / invalid UTF-8 after one percent-decode is refused in every scope.
+func TestPaths_InvalidUTF8Refused(t *testing.T) {
+	for name, cfg := range map[string]Config{
+		"platform": {ExposureScope: ScopePlatform},
+		"app":      {ExposureScope: ScopeApp, AppPathPrefix: "/apps/T/S/"},
+	} {
+		addr, rec := startGuarded(t, cfg)
+		for _, target := range []string{"/apps/T/S/%c0%ae%c0%ae/", "/apps/T/S/%e0%80%ae", "/apps/T/S/%ff", "/api/v1/apps/%c0%af"} {
+			before := rec.hits()
+			if code := rawStatus(t, addr, target, "", guardNode); code == 200 || rec.hits() != before {
+				t.Errorf("%s scope %s: status %d, hits +%d; want refused", name, target, code, rec.hits()-before)
+			}
+		}
+	}
+}

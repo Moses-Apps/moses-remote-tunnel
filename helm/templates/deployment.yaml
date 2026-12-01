@@ -152,6 +152,11 @@ spec:
             {{- /* Access mode: "funnel" (public, default) or "tailnet"
                    (private — tailnet-only). Orthogonal to the exposure scope
                    and likewise (re)configurable at runtime from the panel. */}}
+            {{- /* Control fails closed: only a person holding this app role
+                   (granted by a tenant admin) may start/stop/reconfigure. Empty
+                   value = any tenant member (NOT recommended). */}}
+            - name: MOSES_TUNNEL_OPERATOR_ROLE
+              value: {{ $.Values.access.operatorRole | quote }}
             - name: MOSES_TUNNEL_ACCESS_MODE
               value: {{ $.Values.access.mode | default "funnel" | quote }}
             {{- end }}

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // fallbackHostname is used when neither TS_HOSTNAME nor the platform wiring
@@ -151,7 +152,33 @@ func withHostGuard(next http.Handler, publicURL string) http.Handler {
 			refuse(w, r, "foreign SNI")
 			return
 		}
+		if !utf8.ValidString(r.URL.Path) {
+			http.Error(w, `{"error":"bad_path","code":"E_BAD_PATH"}`, http.StatusBadRequest)
+			return
+		}
+		// Client Connection tokens may only be the ones a websocket needs: a
+		// client must not be able to name (and so make the proxy drop) headers
+		// the connector sets itself.
+		var keep []string
+		for _, tok := range strings.Split(strings.Join(r.Header.Values("Connection"), ","), ",") {
+			switch strings.ToLower(strings.TrimSpace(tok)) {
+			case "upgrade":
+				keep = append(keep, "Upgrade")
+			case "keep-alive":
+				keep = append(keep, "keep-alive")
+			case "close":
+				keep = append(keep, "close")
+			}
+		}
+		r.Header.Del("Connection")
+		if len(keep) > 0 {
+			r.Header.Set("Connection", strings.Join(keep, ", "))
+		}
 		for k := range r.Header {
+			if strings.Contains(k, "_") { // X_Moses_User_ID and friends
+				delete(r.Header, k)
+				continue
+			}
 			lk := strings.ToLower(k)
 			for _, p := range strippedHeaderPrefixes {
 				if strings.HasPrefix(lk, p) {

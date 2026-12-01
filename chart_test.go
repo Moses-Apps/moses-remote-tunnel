@@ -225,3 +225,13 @@ func TestChartVersionMatchesApp(t *testing.T) {
 		t.Errorf("Chart.yaml version/appVersion = %q/%q, want %s", c.Version, c.AppVersion, appVersion)
 	}
 }
+
+// Control fails closed by default; empty is the documented opt-out.
+func TestChart_OperatorRoleDefaultsToOperator(t *testing.T) {
+	if v, ok := envValue(appDeployment(t, renderChart(t)), "MOSES_TUNNEL_OPERATOR_ROLE"); !ok || v != "operator" {
+		t.Errorf("MOSES_TUNNEL_OPERATOR_ROLE = %q (present %v), want operator", v, ok)
+	}
+	if v, ok := envValue(appDeployment(t, renderChart(t, "access.operatorRole=")), "MOSES_TUNNEL_OPERATOR_ROLE"); !ok || v != "" {
+		t.Errorf("opt-out: MOSES_TUNNEL_OPERATOR_ROLE = %q (present %v), want present and empty", v, ok)
+	}
+}

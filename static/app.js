@@ -335,10 +335,32 @@
       .then(function (data) {
         renderConfig(data.config);
         render(data.tunnel);
+        applyViewer(data.viewer);
       })
       .catch(function (e) {
         showError('Failed to reach the connector: ' + e.message);
       });
+  }
+
+  // applyViewer: a signed-in person without the operator role can SEE the
+  // status but not operate the tunnel. Say so plainly and disable the controls
+  // (the connector refuses their calls with 403 anyway).
+  function applyViewer(viewer) {
+    var node = document.getElementById('role-notice');
+    var can = !viewer || viewer.canOperate !== false;
+    if (node) {
+      node.hidden = can;
+      node.textContent = can
+        ? ''
+        : "You can see the tunnel's status. To start or change it, a workspace admin has to grant you the '" +
+          ((viewer && viewer.requiredRole) || 'operator') +
+          "' role for this app: open the app's menu \u2192 Access \u2192 App Roles.";
+    }
+    if (!can) {
+      [el.btnToggle, el.btnConnectTS, el.btnSave].forEach(function (b) {
+        if (b) b.disabled = true;
+      });
+    }
   }
 
   // detectEdge auto-fills the edge URL from the connector's probe.
