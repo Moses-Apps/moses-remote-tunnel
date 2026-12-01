@@ -35,6 +35,10 @@ tailscale:
   authKeySecretName: ""
   # authKeySecretKey — key within that Secret. Default "TS_AUTHKEY".
   authKeySecretKey: "TS_AUTHKEY"
+  # uploadLogs — false (default) sets TS_NO_LOGS_NO_SUPPORT=true so tsnet does
+  # not upload node logs to Tailscale. Set true to allow it (Tailscale support
+  # can then read this node's logs).
+  uploadLogs: false
   # hostname — tailnet node name. Empty -> the connector derives
   # "<app slug>-<tenant8>" (tsnet would otherwise call the node "server").
   hostname: ""

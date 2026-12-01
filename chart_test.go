@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"os"
 	"os/exec"
 	"testing"
 
@@ -181,5 +182,46 @@ func TestChart_ExplicitHostnameFromValues(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("TS_HOSTNAME not rendered from tailscale.hostname")
+	}
+}
+
+func envValue(d map[string]any, name string) (string, bool) {
+	c := first(dig(d, "spec", "template", "spec", "containers"))
+	for _, e := range asList(c["env"]) {
+		m := asMap(e)
+		if m["name"] == name {
+			v, _ := m["value"].(string)
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// Privacy default: tsnet must not upload node logs to Tailscale; opt-out is a
+// value, not a code change.
+func TestChart_NoLogUploadByDefault(t *testing.T) {
+	if v, ok := envValue(appDeployment(t, renderChart(t)), "TS_NO_LOGS_NO_SUPPORT"); !ok || v != "true" {
+		t.Errorf("TS_NO_LOGS_NO_SUPPORT = %q (present %v), want true", v, ok)
+	}
+	if _, ok := envValue(appDeployment(t, renderChart(t, "tailscale.uploadLogs=true")), "TS_NO_LOGS_NO_SUPPORT"); ok {
+		t.Errorf("tailscale.uploadLogs=true must drop TS_NO_LOGS_NO_SUPPORT")
+	}
+}
+
+// Chart.yaml, config, openapi and code report one version.
+func TestChartVersionMatchesApp(t *testing.T) {
+	raw, err := os.ReadFile("helm/Chart.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c struct {
+		Version    string `yaml:"version"`
+		AppVersion string `yaml:"appVersion"`
+	}
+	if err := yaml.Unmarshal(raw, &c); err != nil {
+		t.Fatal(err)
+	}
+	if c.Version != appVersion || c.AppVersion != appVersion {
+		t.Errorf("Chart.yaml version/appVersion = %q/%q, want %s", c.Version, c.AppVersion, appVersion)
 	}
 }

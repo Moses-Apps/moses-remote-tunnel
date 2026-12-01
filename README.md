@@ -61,6 +61,17 @@ Release **1.1.0** is written against the current Moses platform and needs:
 - **Network (tsnet):** egress to DNS and HTTPS (443) to Tailscale's control plane and DERP relays; UDP (STUN 3478, direct WireGuard) is optional — without it traffic uses DERP over 443. Egress to the Moses edge service named by `MOSES_EDGE_URL`.
 - **Toolchain:** Go 1.27.4, `tailscale.com` v1.106.1; runtime image `alpine:3.24.4`.
 
+### Known limitations of 1.1.0 (read before enabling remote access)
+
+- **(a) The public name returns "not found" until an admin approves it.** The Moses edge only routes hostnames on its remote-access allowlist. After the tunnel is up, an admin has to add the `*.ts.net` hostname shown in the panel under **Remote Access** in Moses (`RemoteAccessPanel.tsx`, tenant admin) and approve it. Without that, requests for the public name get a 404 from the edge, by design.
+- **(b) The panel cannot request that approval automatically yet.** Apps run on a separate origin without a Moses session, so the panel only shows the hostname to add. An app-side request needs a platform route that does not exist yet.
+- **(c) Pods in the same project namespace can forge the gateway's identity headers** (`X-Moses-User-ID`, `X-Moses-Tenant-ID`) and call the control API directly until the platform restricts pod-to-pod access to apps or gives apps a way to verify the gateway. This is a known platform-side gap; the app cannot close it.
+- **Operator role.** The platform puts only a role that a tenant admin granted for this app into `X-Moses-App-Role`; there is no built-in "tenant admin" value, so the default stays open to every tenant member who can open the app. The config declares an `operator` role: grant it to the admins who may run the tunnel and set `MOSES_TUNNEL_OPERATOR_ROLE=operator` (chart `env.MOSES_TUNNEL_OPERATOR_ROLE`) to make it exclusive. A platform-side default for apps that expose the platform is still needed.
+- **(d) Delete the old `server`, `server-1` ... nodes in the Tailscale admin console.** The node is now named `<app slug>-<tenant8>` and the old URLs do not return.
+- **Logs:** the chart sets `TS_NO_LOGS_NO_SUPPORT=true`, so tsnet uploads no node logs to Tailscale. Set `tailscale.uploadLogs: true` to opt out of that.
+- **Path scope:** in `app` scope the connector refuses paths with dot segments, encoded slashes/dots/backslashes, `;`, `//`, control characters or double encoding (404) and forwards only the cleaned path, on a path-segment boundary.
+- **Host:** the funnel handler accepts only the node's exact public name (optionally `:443`), rejects absolute-form targets and a foreign TLS SNI with 421, forwards that bare name as `Host`, and drops client `X-Forwarded-*`, `Forwarded`, `X-Original-*`, `X-Envoy-*` and `X-Moses-*` headers (it sets `X-Forwarded-Proto` itself).
+
 ### What changed in 1.1.0
 
 - **Security (Host pinning):** the reverse proxy now forwards only requests whose `Host` is the node's own `<node>.<tailnet>.ts.net` name; any other Host gets `421` and never reaches the Moses edge (Funnel routes by SNI, the Host header is client-chosen, so before this an internet client could send the platform's own Host and bypass the approved-hostname allowlist, which the edge enforces only by Host matching). Client `X-Forwarded-Host`/`Forwarded` are dropped; the Host header itself is still passed through unchanged for the platform's Origin==Host CSRF check.

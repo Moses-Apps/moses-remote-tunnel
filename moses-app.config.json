@@ -12,6 +12,9 @@
   "skills": [
     "skills/usage.md"
   ],
+  "access": {
+    "roles": ["operator"]
+  },
   "displayLocations": ["apps"],
   "permissions": [],
   "apiEndpoints": {

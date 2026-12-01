@@ -122,6 +122,10 @@ spec:
                   name: {{ $.Values.tailscale.authKeySecretName }}
                   key: {{ $.Values.tailscale.authKeySecretKey | default "TS_AUTHKEY" }}
             {{- end }}
+            {{- if not $.Values.tailscale.uploadLogs }}
+            - name: TS_NO_LOGS_NO_SUPPORT
+              value: "true"
+            {{- end }}
             {{- if $.Values.tailscale.hostname }}
             - name: TS_HOSTNAME
               value: {{ $.Values.tailscale.hostname | quote }}

@@ -187,3 +187,12 @@ func TestControlResponses_NotCacheable(t *testing.T) {
 		t.Errorf("missing X-Content-Type-Options: nosniff on /health")
 	}
 }
+
+// The status JSON is readable by agents: it must never carry the login link.
+func TestStatus_NeverContainsAuthURL(t *testing.T) {
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	rec := serveControl(t, http.MethodGet, "/api/v1/status", nil)
+	if strings.Contains(strings.ToLower(rec.Body.String()), "authurl") {
+		t.Errorf("status JSON mentions authURL: %s", rec.Body.String())
+	}
+}

@@ -99,28 +99,70 @@ func hostOf(v string) string {
 	return strings.TrimSuffix(v, ".")
 }
 
+// exactHost normalises a Host header for comparison: lower-case, one optional
+// ":443", one optional trailing dot. Nothing else is tolerated, so "x/evil",
+// "x:evil", "x?q", "u@x" or "x:8443" never equal the node name.
+func exactHost(v string) string {
+	v = strings.ToLower(v)
+	v = strings.TrimSuffix(v, ":443")
+	return strings.TrimSuffix(v, ".")
+}
+
+// strippedHeaderPrefixes are removed from every inbound internet request: a
+// client must never supply forwarding information or platform identity.
+var strippedHeaderPrefixes = []string{
+	"x-forwarded-", "x-original-", "x-envoy-", "x-moses-", "x-real-ip", "x-client-ip",
+	"forwarded", "x-user-", "x-tenant-", "x-forwarded",
+}
+
 // withHostGuard forwards only requests addressed to the node's OWN public name.
 //
 // Funnel routes by SNI, but the Host header is client-chosen: without this an
 // internet client could connect to the funnel hostname and send the platform's
 // own Host, which the Moses edge routes, bypassing the approved-hostname
-// allowlist (enforced only by Envoy host matching). Anything else is refused
-// with 421 Misdirected Request and never reaches the edge. If the node's own
-// name is unknown the guard fails closed. Client-supplied forwarding host
-// headers are dropped; the Host header itself is left untouched for the
-// platform's Origin==Host CSRF check.
+// allowlist (enforced only by Envoy host matching). The match is EXACT (see
+// exactHost); anything else, any absolute-form request target, and any TLS SNI
+// other than the node's name is refused with 421 and never reaches the edge.
+// If the node's own name is unknown the guard fails closed. Upstream then sees
+// exactly the bare public name as Host (needed for the platform's Origin==Host
+// CSRF check), client forwarding/identity headers are dropped, and the
+// connector sets X-Forwarded-Proto itself (X-Forwarded-For is added by the
+// reverse proxy from the real peer).
 func withHostGuard(next http.Handler, publicURL string) http.Handler {
 	want := hostOf(publicURL)
+	refuse := func(w http.ResponseWriter, r *http.Request, why string) {
+		log.Printf("tunnel: refused request (%s) for Host %q (this node is %q)", why, r.Host, want)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusMisdirectedRequest)
+		_, _ = w.Write([]byte(`{"error":"misdirected_request","code":"E_MISDIRECTED_REQUEST"}`))
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if want == "" || hostOf(r.Host) != want {
-			log.Printf("tunnel: refused request for foreign Host %q (this node is %q)", r.Host, want)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusMisdirectedRequest)
-			_, _ = w.Write([]byte(`{"error":"misdirected_request","code":"E_MISDIRECTED_REQUEST"}`))
+		switch {
+		case want == "":
+			refuse(w, r, "node name unknown")
+			return
+		case r.URL.IsAbs() || r.URL.Host != "":
+			refuse(w, r, "absolute-form request target")
+			return
+		case exactHost(r.Host) != want:
+			refuse(w, r, "foreign host")
+			return
+		case r.TLS != nil && r.TLS.ServerName != "" && exactHost(r.TLS.ServerName) != want:
+			refuse(w, r, "foreign SNI")
 			return
 		}
-		r.Header.Del("X-Forwarded-Host")
-		r.Header.Del("Forwarded")
+		for k := range r.Header {
+			lk := strings.ToLower(k)
+			for _, p := range strippedHeaderPrefixes {
+				if strings.HasPrefix(lk, p) {
+					delete(r.Header, k)
+					break
+				}
+			}
+		}
+		r.Header.Del("Host")
+		r.Host = want
+		r.Header.Set("X-Forwarded-Proto", "https")
 		next.ServeHTTP(w, r)
 	})
 }
