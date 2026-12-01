@@ -393,7 +393,8 @@ func (m *Manager) Enable(ctx context.Context) error {
 		return err
 	}
 
-	srv := &http.Server{Handler: proxy}
+	// The Host guard is outermost for BOTH scopes: see withHostGuard.
+	srv := &http.Server{Handler: withHostGuard(proxy, publicURL)}
 	m.mu.Lock()
 	m.running = true
 	m.public = publicURL

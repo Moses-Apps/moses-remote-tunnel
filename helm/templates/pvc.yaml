@@ -15,6 +15,11 @@ metadata:
   labels:
     {{- include "agent-deployed-app.labels" . | nindent 4 }}
     app.kubernetes.io/component: tsnet-state
+  annotations:
+    {{- /* The node key lives here. Deleting it (helm uninstall, a release
+           recreated by a redeploy) forces a new Tailscale login and a new
+           hostname with a "-N" suffix, so Helm must never delete it. */}}
+    helm.sh/resource-policy: keep
 spec:
   accessModes:
     - ReadWriteOnce

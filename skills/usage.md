@@ -45,9 +45,22 @@ Whatever the access mode or scope, traffic always goes through the Moses edge �
 the gateway ForwardAuth and per-app access checks stay enforced. Neither axis
 bypasses platform auth.
 
-## Control endpoints
+## What an agent may and may not do
 
-All under `MOSES_BASE_PATH` (bare path when unset):
+Agents get **read-only** App Tools only: `GET /api/v1/status` and `GET /health`.
+Opening, closing or reconfiguring remote access, and the Tailscale login link,
+are operated by a **person in the control panel**. Do not try to call the
+operator endpoints below: they are not published as tools and the connector
+refuses agent-marked calls with `403 agent_forbidden`. If a user asks you to
+turn remote access on or off, tell them to open the Moses Tunnel app. Never
+ask a user to paste a Tailscale auth key into chat.
+
+## Control endpoints (operated from the panel)
+
+All under `MOSES_BASE_PATH` (bare path when unset). Operator routes
+(`config` POST, `enable`, `disable`, `edge-detect`, `auth/start`,
+`auth/status`) need a signed-in person (gateway identity headers) and refuse
+agent calls:
 
 - `GET  /api/v1/status` — `{ enabled, running, publicURL, provider, tailnet,
   exposureScope, appPathPrefix, accessMode }` plus a secret-free `config`
@@ -73,8 +86,9 @@ All under `MOSES_BASE_PATH` (bare path when unset):
   (`{ inProgress, authURL, backendState, authenticated }`).
 - `GET  /health`, `GET /api/openapi.json` — probe + discovery hook.
 
-The mutating + diagnostic endpoints enforce the tenant cross-check; a
-mismatched `X-Moses-Tenant-ID` returns 403 before anything is touched.
+The operator endpoints enforce the agent refusal, the gateway-identity check
+and the tenant cross-check; a mismatched `X-Moses-Tenant-ID` returns 403 before
+anything is touched.
 
 ## Interactive Tailscale auth (no key to paste)
 
@@ -127,7 +141,7 @@ be (re)configured from its UI without a `helm upgrade`.
    them that way. If you add a status field, it must not be auth-key-shaped.
    The auth key IS persisted, but only into `runtime-config.json` mode `0600`
    on the connector's own PVC — never a ConfigMap, log line, or response body.
-2. **Never rewrite the inbound `Host` header in the reverse proxy.** The
+2. **Never rewrite the inbound `Host` header in the reverse proxy, and never forward a foreign one.** `withHostGuard` (`internal/tunnel/hardening.go`) answers 421 for every Host except the node's own ts.net name, in both scopes (`internal/tunnel/hostguard_test.go`). The
    platform's CSRF check needs `Origin == Host`. The proxy `Director` sets
    only the outbound URL scheme/host; `req.Host` stays as the public client
    sent it. There is a test that fails if you break this
@@ -144,14 +158,17 @@ be (re)configured from its UI without a `helm upgrade`.
    (`NormalizeAccessMode`) — zero behaviour change for existing deploys. The
    access mode is orthogonal to the exposure scope; both axes compose.
 6. Keep `registerAPIRoutes` the single route source, and keep the
-   `enforceTenantMatch` guard on mutating endpoints.
+   `requireOperator` guard on every operator endpoint.
 
 ## Adding a control endpoint
 
 1. Add the handler in `main.go`.
 2. Register it in `registerAPIRoutes` under `baseURL`.
-3. Add it to `api/openapi.json` so it becomes an MCP tool.
-4. If it mutates state, call `enforceTenantMatch` first.
+3. Add it to `api/openapi.json` ONLY if it is a harmless read — every operation
+   there becomes an MCP tool an agent can call. Never list a state-changing or
+   login-link operation (`TestOpenAPI_ExposesNoControlOperations` fails).
+4. If it mutates state or reveals anything account-scoped, call
+   `requireOperator` first (agent refusal + gateway identity + tenant + role).
 
 ## Verification
 

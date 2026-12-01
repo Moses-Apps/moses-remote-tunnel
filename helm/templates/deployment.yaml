@@ -34,13 +34,13 @@ spec:
         {{- end }}
         moses-manager.eu/managed-by: moses
     spec:
-      {{- /* CHAT-t5d1u.6: the app container runs as non-root uid 1000 (see
-             Dockerfile) and must write the tsnet state PVC. fsGroup 1000
-             makes the mounted volume group-writable for that user. */}}
-      {{- if eq .name "app" }}
+      {{- /* Pod hardening (platform + default-template direction): no API
+             token, non-root uid/gid 1000 (matches the Dockerfile USER),
+             seccomp RuntimeDefault. fsGroup 1000 makes the tsnet state PVC
+             writable for that user. */}}
+      automountServiceAccountToken: {{ $.Values.automountServiceAccountToken | default false }}
       securityContext:
-        fsGroup: 1000
-      {{- end }}
+        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
       containers:
         - name: {{ .name }}
           {{- $imgSpec := dict "repository" "placeholder" "tag" "latest" "pullPolicy" "IfNotPresent" }}
@@ -51,6 +51,8 @@ spec:
           {{- end }}
           image: "{{ $imgSpec.repository }}:{{ $imgSpec.tag }}"
           imagePullPolicy: {{ $imgSpec.pullPolicy | default "IfNotPresent" }}
+          securityContext:
+            {{- toYaml $.Values.securityContext | nindent 12 }}
           ports:
             - name: http
               containerPort: {{ .port }}
@@ -120,6 +122,10 @@ spec:
                   name: {{ $.Values.tailscale.authKeySecretName }}
                   key: {{ $.Values.tailscale.authKeySecretKey | default "TS_AUTHKEY" }}
             {{- end }}
+            {{- if $.Values.tailscale.hostname }}
+            - name: TS_HOSTNAME
+              value: {{ $.Values.tailscale.hostname | quote }}
+            {{- end }}
             - name: TS_STATE_DIR
               value: {{ $.Values.tailscale.stateDir | default "/var/lib/moses-tunnel/tsnet" | quote }}
             {{- /* CHAT-t4l6c.2: when deployed by Moses the platform resolves the
@@ -145,11 +151,15 @@ spec:
             - name: MOSES_TUNNEL_ACCESS_MODE
               value: {{ $.Values.access.mode | default "funnel" | quote }}
             {{- end }}
-          {{- if eq .name "app" }}
+          {{- /* Read-only root: writable paths are the tsnet state volume and
+                 a scratch /tmp only. */}}
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if eq .name "app" }}
             - name: tsnet-state
               mountPath: {{ $.Values.tailscale.stateDir | default "/var/lib/moses-tunnel/tsnet" }}
-          {{- end }}
+            {{- end }}
           {{- if .healthCheck }}
           startupProbe:
             httpGet:
@@ -175,10 +185,13 @@ spec:
       {{- /* CHAT-t5d1u.6: the tsnet state PVC, mounted into the app pod so
              the Tailscale node identity (and public hostname) is stable
              across restarts. */}}
-      {{- if eq .name "app" }}
       volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        {{- if eq .name "app" }}
         - name: tsnet-state
           persistentVolumeClaim:
             claimName: {{ include "agent-deployed-app.fullname" $ }}-tsnet-state
-      {{- end }}
+        {{- end }}
 {{- end }}

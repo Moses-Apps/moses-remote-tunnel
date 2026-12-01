@@ -470,7 +470,7 @@ func TestReverseProxy_EdgeUnreachable(t *testing.T) {
 	defer m.Disable(context.Background())
 
 	addr := waitForAddr(t, fake)
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://" + addr + "/x")
+	resp, err := getWithHost(&http.Client{Timeout: 5 * time.Second}, "http://"+addr+"/x", "x.ts.net")
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
@@ -915,7 +915,7 @@ func TestManager_AccessModeComposesWithExposureScope(t *testing.T) {
 	addr := waitForAddr(t, fake)
 	cl := &http.Client{Timeout: 5 * time.Second}
 
-	resp, err := cl.Get("http://" + addr + "/apps/acme/notes/index.html")
+	resp, err := getWithHost(cl, "http://"+addr+"/apps/acme/notes/index.html", fake.publicHostForTest())
 	if err != nil {
 		t.Fatalf("in-scope request: %v", err)
 	}
@@ -924,7 +924,7 @@ func TestManager_AccessModeComposesWithExposureScope(t *testing.T) {
 		t.Errorf("in-scope path: got %d want 200", resp.StatusCode)
 	}
 
-	resp, err = cl.Get("http://" + addr + "/auth/login")
+	resp, err = getWithHost(cl, "http://"+addr+"/auth/login", fake.publicHostForTest())
 	if err != nil {
 		t.Fatalf("out-of-scope request: %v", err)
 	}
@@ -982,3 +982,16 @@ func mustJSON(t *testing.T, v interface{}) string {
 	}
 	return string(b)
 }
+
+// getWithHost issues a GET whose Host header is the node's public name, as a
+// request arriving over the Funnel would (the Host guard refuses any other).
+func getWithHost(cl *http.Client, rawURL, host string) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Host = host
+	return cl.Do(req)
+}
+
+func (f *fakeFunneler) publicHostForTest() string { return hostOf(f.publicURL) }

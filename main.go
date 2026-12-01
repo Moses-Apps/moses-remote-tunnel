@@ -143,6 +143,7 @@ func main() {
 		effectiveCfg = tunnel.EnvConfig()
 		persistedRC = tunnel.RuntimeConfig{}
 	}
+	log.Printf("tunnel: %s; node name %q", tunnel.DescribeState(effectiveCfg.StateDir), tunnel.EffectiveHostname(effectiveCfg))
 	tunnelManager = tunnel.NewManager(effectiveCfg).
 		WithEnablePersister(persistEnableIntent)
 
@@ -219,7 +220,7 @@ func main() {
 		// withEmbeddingHeaders emits the Content-Security-Policy frame-ancestors
 		// policy (MOSES_EMBEDDING_FRAMING) on HTML responses; JSON / OpenAPI
 		// responses skip it.
-		Handler:      withEmbeddingHeaders(mux),
+		Handler:      withSecurityHeaders(withEmbeddingHeaders(mux)),
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 15 * time.Second,
 		IdleTimeout:  60 * time.Second,
@@ -445,6 +446,10 @@ func withEmbeddingHeaders(next http.Handler) http.Handler {
 	})
 }
 
+// appVersion is reported by GET /api/v1/status; keep it equal to the version in
+// moses-app.config.json and api/openapi.json.
+const appVersion = "1.1.0"
+
 var startTime = time.Now()
 
 func handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -483,7 +488,7 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"app":     "moses-tunnel",
-		"version": "1.0.0",
+		"version": appVersion,
 		"uptime":  time.Since(startTime).Round(time.Second).String(),
 		"tunnel":  tunnelSnapshot(),
 		"config":  runtimeConfigView(),
@@ -523,7 +528,7 @@ func handleTunnelEnable(w http.ResponseWriter, r *http.Request) {
 	if rejectCrossSiteCSRF(w, r) {
 		return
 	}
-	if enforceTenantMatch(w, r) {
+	if requireOperator(w, r) {
 		return
 	}
 	if tunnelManager == nil {
@@ -563,7 +568,7 @@ func handleTunnelDisable(w http.ResponseWriter, r *http.Request) {
 	if rejectCrossSiteCSRF(w, r) {
 		return
 	}
-	if enforceTenantMatch(w, r) {
+	if requireOperator(w, r) {
 		return
 	}
 	if tunnelManager == nil {
@@ -634,7 +639,7 @@ func handleTunnelConfigSave(w http.ResponseWriter, r *http.Request) {
 	if rejectCrossSiteCSRF(w, r) {
 		return
 	}
-	if enforceTenantMatch(w, r) {
+	if requireOperator(w, r) {
 		return
 	}
 
@@ -818,7 +823,7 @@ func handleEdgeDetect(w http.ResponseWriter, r *http.Request) {
 		writeMethodNotAllowed(w)
 		return
 	}
-	if enforceTenantMatch(w, r) {
+	if requireOperator(w, r) {
 		return
 	}
 	if v, ok := tunnel.EnvEdgeURLConfigured(); ok {
@@ -860,7 +865,7 @@ func handleAuthStart(w http.ResponseWriter, r *http.Request) {
 	if rejectCrossSiteCSRF(w, r) {
 		return
 	}
-	if enforceTenantMatch(w, r) {
+	if requireOperator(w, r) {
 		return
 	}
 	if tunnelManager == nil {
@@ -891,7 +896,7 @@ func handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		writeMethodNotAllowed(w)
 		return
 	}
-	if enforceTenantMatch(w, r) {
+	if requireOperator(w, r) {
 		return
 	}
 	var auth tunnel.AuthState

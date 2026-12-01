@@ -173,10 +173,11 @@ func TestOpenAPISpec_ServersBasePathFree(t *testing.T) {
 	}
 }
 
-// TestOpenAPISpec_DeclaresControlEndpoints: the spec must describe the three
-// real control endpoints so the platform's discovery hook turns them into
-// MCP tools.
-func TestOpenAPISpec_DeclaresControlEndpoints(t *testing.T) {
+// TestOpenAPISpec_DeclaresReadOnlyEndpoints: the spec is what the platform's
+// discovery hook turns into agent tools, so it publishes only the harmless
+// reads. Control operations are deliberately absent (see
+// TestOpenAPI_ExposesNoControlOperations in authz_test.go).
+func TestOpenAPISpec_DeclaresReadOnlyEndpoints(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("api", "openapi.json"))
 	if err != nil {
 		t.Fatalf("read OpenAPI spec: %v", err)
@@ -187,12 +188,7 @@ func TestOpenAPISpec_DeclaresControlEndpoints(t *testing.T) {
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		t.Fatalf("parse OpenAPI spec: %v", err)
 	}
-	for _, want := range []string{
-		"/health", "/api/v1/status", "/api/v1/tunnel/config",
-		"/api/v1/tunnel/enable", "/api/v1/tunnel/disable",
-		"/api/v1/tunnel/edge-detect", "/api/v1/tunnel/auth/start",
-		"/api/v1/tunnel/auth/status",
-	} {
+	for _, want := range []string{"/health", "/api/v1/status"} {
 		if _, ok := spec.Paths[want]; !ok {
 			t.Errorf("OpenAPI spec missing path %q", want)
 		}
