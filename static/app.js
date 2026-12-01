@@ -354,7 +354,7 @@
         ? ''
         : "You can see the tunnel's status. To start or change it, a workspace admin has to grant you the '" +
           ((viewer && viewer.requiredRole) || 'operator') +
-          "' role for this app: open the app's menu \u2192 Access \u2192 App Roles.";
+          "' role for this app: open this app's \u22ef menu in Moses \u2192 Access & sharing \u2192 App Roles, and give yourself the role.";
     }
     if (!can) {
       [el.btnToggle, el.btnConnectTS, el.btnSave].forEach(function (b) {

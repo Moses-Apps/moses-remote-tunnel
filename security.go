@@ -81,7 +81,7 @@ func operatorRole() string {
 // roleReason is shown to the person (API detail and panel) when the role is missing.
 func roleReason(role string) string {
 	return "You can see the tunnel's status. To start or change it, a workspace admin has to grant you the '" + role +
-		"' role for this app: open the app's menu \u2192 Access \u2192 App Roles."
+		"' role for this app: open this app's \u22ef menu in Moses \u2192 Access & sharing \u2192 App Roles, and give yourself the role."
 }
 
 // operatorRefusal decides whether r may operate the tunnel. ok means allowed;
