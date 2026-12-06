@@ -297,7 +297,7 @@ func TestAppsLoginLink_OnlyOnOperatorRoute(t *testing.T) {
 	m := tunnel.NewManager(tunnel.Config{EdgeURL: "http://edge.invalid", StateDir: t.TempDir(), Hostname: "p", AppsNode: true}).
 		WithFunneler(func() tunnel.Funneler { return primaryStub{} }).
 		WithAppsFunneler(func() tunnel.Funneler { return lf }).
-		WithApprovalProbe(func(context.Context, string, string) (bool, error) { return true, nil })
+		WithApprovalProbe(func(context.Context, string, string) tunnel.ProbeResult { return tunnel.ProbeApproved })
 	tunnelManager = m
 	t.Cleanup(func() { _ = m.Disable(context.Background()); tunnelManager = nil })
 	if err := m.Enable(context.Background()); err != nil {

@@ -141,27 +141,43 @@ type AppsState struct {
 	Message string `json:"message"`
 }
 
-// ApprovalProbe reports whether Moses now serves the given public host name
-// (that is, whether an admin approved it). A non-nil error means "could not
-// tell"; the caller keeps waiting.
-type ApprovalProbe func(ctx context.Context, edgeURL, host string) (approved bool, err error)
+// ProbeResult is the three-way answer of an approval probe.
+type ProbeResult int
+
+const (
+	// ProbeUnknown: no clear answer (transport error, 5xx such as "Moses is
+	// starting", 429, a redirect, anything unexpected). Proves nothing either way.
+	ProbeUnknown ProbeResult = iota
+	// ProbeApproved: Moses serves the name (2xx).
+	ProbeApproved
+	// ProbeRefused: Moses refuses the name (403 from the origin guard, or 404).
+	ProbeRefused
+)
+
+// refusalsToStop is how many consecutive "refused" probes stop a RUNNING node.
+const refusalsToStop = 2
+
+// ApprovalProbe asks whether Moses now serves the given public host name (that
+// is, whether an admin approved it).
+type ApprovalProbe func(ctx context.Context, edgeURL, host string) ProbeResult
 
 // edgeApprovalProbe asks the Moses edge for "/" with the primary's public name
-// as Host, as a request from this pod would arrive, and treats a 2xx answer as
-// "served". An unapproved name is answered 403 by the platform's origin guard
-// (expected; to be confirmed by the owner's spike). Redirects are not followed
-// and a 3xx is NOT approval and nothing is sent that a visitor could not send; no platform API
-// is called. The request carries no identity headers.
-func edgeApprovalProbe(ctx context.Context, edgeURL, host string) (bool, error) {
+// as Host, as a request from this pod would arrive. 2xx = approved; 403 (the
+// platform's origin guard for an unapproved name; expected, to be confirmed by
+// the owner's spike) or 404 = refused; anything else (a transport error, 5xx
+// including "Moses is starting", 429, a redirect) = unknown. Redirects are not
+// followed. Nothing is sent that a visitor could not send; no platform API is
+// called; the request carries no identity headers.
+func edgeApprovalProbe(ctx context.Context, edgeURL, host string) ProbeResult {
 	u, err := url.Parse(strings.TrimSpace(edgeURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return false, errors.New("edge URL is not an absolute http(s) URL")
+		return ProbeUnknown
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(u.String(), "/")+"/", nil)
 	if err != nil {
-		return false, err
+		return ProbeUnknown
 	}
 	req.Host = host
 	req.Header.Set("X-Forwarded-Proto", "https")
@@ -169,10 +185,16 @@ func edgeApprovalProbe(ctx context.Context, edgeURL, host string) (bool, error) 
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
-		return false, err
+		return ProbeUnknown
 	}
 	_ = resp.Body.Close()
-	return resp.StatusCode >= 200 && resp.StatusCode < 300, nil
+	switch {
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		return ProbeApproved
+	case resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound:
+		return ProbeRefused
+	}
+	return ProbeUnknown
 }
 
 // WithAppsFunneler swaps the Funneler factory used for the apps node only.
@@ -453,6 +475,7 @@ func (m *Manager) appsAttempt(ctx context.Context, sup *appsSupervisor, primary 
 	if probe == nil {
 		probe = edgeApprovalProbe
 	}
+	refused := 0
 	tick := time.NewTicker(reprobe)
 	defer tick.Stop()
 	shutdown := func() {
@@ -473,9 +496,17 @@ func (m *Manager) appsAttempt(ctx context.Context, sup *appsSupervisor, primary 
 		case <-tick.C:
 			// A definite "not served" answer (no error) stops the node; an error
 			// (edge unreachable) proves nothing and leaves it running.
-			if ok, perr := probe(ctx, cfg.EdgeURL, primaryHost); perr == nil && !ok && ctx.Err() == nil {
-				shutdown()
-				return true, errPrimaryNotApproved
+			// Only repeated, definite refusals stop a running node; an unclear
+			// answer (edge restarting, 5xx, 429) changes nothing and does not
+			// move the counter either way.
+			switch probe(ctx, cfg.EdgeURL, primaryHost) {
+			case ProbeApproved:
+				refused = 0
+			case ProbeRefused:
+				if refused++; refused >= refusalsToStop && ctx.Err() == nil {
+					shutdown()
+					return true, errPrimaryNotApproved
+				}
 			}
 		}
 	}
@@ -492,19 +523,19 @@ func (m *Manager) waitPrimaryApproved(ctx context.Context, cfg Config, primaryHo
 		poll = 15 * time.Second
 	}
 	for {
-		ok, err := probe(ctx, cfg.EdgeURL, primaryHost)
+		res := probe(ctx, cfg.EdgeURL, primaryHost)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if ok {
+		if res == ProbeApproved {
 			return nil
 		}
 		msg := "Waiting for the first address to be approved in Moses."
 		if lost {
 			msg = lostApprovalMsg
 		}
-		if err != nil {
-			msg = "Waiting for the first address to be approved in Moses (the Moses edge could not be reached just now)."
+		if res == ProbeUnknown {
+			msg = "Waiting for the first address to be approved in Moses (Moses gave no clear answer just now; it may be starting)."
 		}
 		m.phase(AppsWaiting, msg)
 		select {

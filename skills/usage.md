@@ -99,7 +99,7 @@ Optional and **off by default**: a second tsnet node (`<node>-apps`) that
 serves only the host-guarded reverse proxy to the Moses edge, so Moses can give
 apps an address of their own. A person switches it on in the panel
 (`appsNode`). It starts only after the first address is approved in Moses (the
-app asks the edge for `/` with that Host; 2xx = approved, 403 = not yet), and the person
+app asks the edge for `/` with that Host; 2xx = approved, 403/404 = not yet; anything else is "no clear answer" and changes nothing; two refusals in a row switch a running node off), and the person
 then approves the second address in Moses as *Apps for <first address>*. If it
 cannot start, the first address keeps serving and the panel says why. It has no
 control panel and no API of this app. Agents do not operate it (same rule as

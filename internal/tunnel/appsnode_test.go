@@ -82,12 +82,15 @@ func newTwoNodes(t *testing.T, appsOn bool, approved *atomic.Bool) *twoNodes {
 		EdgeURL: edge.URL, AppsNode: appsOn,
 	}).WithFunneler(func() Funneler { return primary }).
 		WithAppsFunneler(func() Funneler { return apps }).
-		WithApprovalProbe(func(_ context.Context, _, host string) (bool, error) {
+		WithApprovalProbe(func(_ context.Context, _, host string) ProbeResult {
 			atomic.AddInt32(&probes, 1)
 			if host != testPrimaryHost {
 				t.Errorf("approval probe asked about %q, want the primary %q", host, testPrimaryHost)
 			}
-			return approved == nil || approved.Load(), nil
+			if approved == nil || approved.Load() {
+				return ProbeApproved
+			}
+			return ProbeRefused
 		}).
 		WithAppsTiming(5*time.Millisecond, 5*time.Millisecond)
 	t.Cleanup(func() { _ = m.Disable(context.Background()) })
@@ -644,11 +647,15 @@ func TestEdgeApprovalProbe(t *testing.T) {
 		w.WriteHeader(status)
 	}))
 	defer edge.Close()
-	for code, want := range map[int]bool{404: false, 403: false, 421: false, 502: false, 200: true, 204: true, 302: false, 301: false} {
+	for code, want := range map[int]ProbeResult{
+		200: ProbeApproved, 204: ProbeApproved,
+		403: ProbeRefused, 404: ProbeRefused,
+		421: ProbeUnknown, 429: ProbeUnknown, 500: ProbeUnknown, 502: ProbeUnknown, 503: ProbeUnknown, 504: ProbeUnknown,
+		301: ProbeUnknown, 302: ProbeUnknown,
+	} {
 		status = code
-		ok, err := edgeApprovalProbe(context.Background(), edge.URL, testPrimaryHost)
-		if err != nil || ok != want {
-			t.Errorf("edge answered %d: approved=%v err=%v, want %v", code, ok, err, want)
+		if got := edgeApprovalProbe(context.Background(), edge.URL, testPrimaryHost); got != want {
+			t.Errorf("edge answered %d: probe %v, want %v", code, got, want)
 		}
 		if gotHost != testPrimaryHost {
 			t.Errorf("probe sent Host %q, want the primary's public name", gotHost)
@@ -659,11 +666,11 @@ func TestEdgeApprovalProbe(t *testing.T) {
 			}
 		}
 	}
-	if _, err := edgeApprovalProbe(context.Background(), "not a url", testPrimaryHost); err == nil {
-		t.Error("a bad edge URL must be an error, not 'approved'")
+	if got := edgeApprovalProbe(context.Background(), "not a url", testPrimaryHost); got != ProbeUnknown {
+		t.Errorf("a bad edge URL: %v, want unknown (never approved)", got)
 	}
-	if ok, err := edgeApprovalProbe(context.Background(), "http://127.0.0.1:1", testPrimaryHost); ok || err == nil {
-		t.Errorf("unreachable edge: ok=%v err=%v, want not approved + error", ok, err)
+	if got := edgeApprovalProbe(context.Background(), "http://127.0.0.1:1", testPrimaryHost); got != ProbeUnknown {
+		t.Errorf("unreachable edge: %v, want unknown", got)
 	}
 }
 
@@ -764,5 +771,158 @@ func TestAppsHostname_NeverEqualsPrimary(t *testing.T) {
 	got := AppsHostname(Config{Hostname: "same", AppsHostname: "SAME"})
 	if got != "same-apps" {
 		t.Errorf("got %q, want the default", got)
+	}
+}
+
+// --- review follow-up 2: three-way probe, two refusals stop a running node ----------
+
+// scriptedProbe answers from a queue, then repeats the last answer.
+type scriptedProbe struct {
+	mu    sync.Mutex
+	queue []ProbeResult
+	last  ProbeResult
+	calls int
+}
+
+func (p *scriptedProbe) set(r ...ProbeResult) {
+	p.mu.Lock()
+	p.queue, p.calls = r, 0
+	p.mu.Unlock()
+}
+func (p *scriptedProbe) fn(context.Context, string, string) ProbeResult {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls++
+	if len(p.queue) > 0 {
+		p.last, p.queue = p.queue[0], p.queue[1:]
+	}
+	return p.last
+}
+func (p *scriptedProbe) callCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
+}
+
+func newScripted(t *testing.T, first ProbeResult) (*twoNodes, *scriptedProbe) {
+	t.Helper()
+	n := newTwoNodes(t, true, nil)
+	sp := &scriptedProbe{last: first}
+	n.m.WithApprovalProbe(sp.fn).WithAppsReprobe(10 * time.Millisecond)
+	return n, sp
+}
+
+// countStarts makes the apps funneler factory count how many times the node was
+// (re)started.
+func countStarts(n *twoNodes) *int32 {
+	var c int32
+	n.m.WithAppsFunneler(func() Funneler { atomic.AddInt32(&c, 1); return n.apps })
+	return &c
+}
+
+func waitStarts(t *testing.T, c *int32, want int32) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for atomic.LoadInt32(c) < want && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := atomic.LoadInt32(c); got != want {
+		t.Fatalf("apps node started %d times, want %d", got, want)
+	}
+}
+
+func waitCalls(t *testing.T, sp *scriptedProbe, n int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for sp.callCount() < n && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if sp.callCount() < n {
+		t.Fatalf("probe called %d times, want >= %d", sp.callCount(), n)
+	}
+}
+
+func TestAppsNode_Edge503KeepsRunningNodeUp(t *testing.T) {
+	n, sp := newScripted(t, ProbeApproved)
+	if err := n.m.Enable(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitApps(t, n.m, AppsUp)
+	sp.set(ProbeUnknown) // "503 Moses is starting", transport errors, 429 ...
+	waitCalls(t, sp, 10)
+	if st := n.m.AppsStatus(); st.Phase != AppsUp {
+		t.Fatalf("an unclear answer tore the node down: %+v", st)
+	}
+	if code, _ := do(t, waitForAddr(t, n.apps), testAppsHost, http.MethodGet, "/x", nil); code != 200 {
+		t.Errorf("apps listener stopped serving: %d", code)
+	}
+}
+
+func TestAppsNode_OneRefusalThenApprovedStaysUp(t *testing.T) {
+	n, sp := newScripted(t, ProbeApproved)
+	starts := countStarts(n)
+	if err := n.m.Enable(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitApps(t, n.m, AppsUp)
+	sp.set(ProbeRefused, ProbeApproved) // then repeats approved
+	waitCalls(t, sp, 12)
+	if st := n.m.AppsStatus(); st.Phase != AppsUp {
+		t.Fatalf("a single refusal stopped the node: %+v", st)
+	}
+	if got := atomic.LoadInt32(starts); got != 1 {
+		t.Fatalf("a single refusal restarted the node (%d starts)", got)
+	}
+}
+
+// unknown neither advances nor resets the refusal counter.
+func TestAppsNode_UnknownBetweenRefusalsDoesNotResetCounter(t *testing.T) {
+	n, sp := newScripted(t, ProbeApproved)
+	starts := countStarts(n)
+	if err := n.m.Enable(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitApps(t, n.m, AppsUp)
+	// refused, unclear, unclear, refused -> stops at the second refusal; the
+	// following approvals bring it back (a second start proves it stopped).
+	sp.set(ProbeRefused, ProbeUnknown, ProbeUnknown, ProbeRefused, ProbeApproved)
+	waitStarts(t, starts, 2)
+}
+
+func TestAppsNode_TwoRefusalsStopThenApprovedStartsAgain(t *testing.T) {
+	n, sp := newScripted(t, ProbeApproved)
+	if err := n.m.Enable(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitApps(t, n.m, AppsUp)
+	aAddr := waitForAddr(t, n.apps)
+	sp.set(ProbeRefused, ProbeRefused) // then repeats refused
+	st := waitApps(t, n.m, AppsWaiting)
+	if !strings.Contains(st.Message, "no longer approved") {
+		t.Errorf("message %q", st.Message)
+	}
+	if _, err := net.DialTimeout("tcp", aAddr, 300*time.Millisecond); err == nil {
+		t.Error("apps listener still accepts connections")
+	}
+	primaryStillServes(t, n)
+	sp.set(ProbeApproved)
+	waitApps(t, n.m, AppsUp)
+}
+
+func TestAppsNode_NotStartedStaysOffOnUnknownAndRefused(t *testing.T) {
+	for name, res := range map[string]ProbeResult{"503": ProbeUnknown, "403": ProbeRefused} {
+		t.Run(name, func(t *testing.T) {
+			n, sp := newScripted(t, res)
+			if err := n.m.Enable(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			waitCalls(t, sp, 8)
+			if n.apps.addr() != "" || n.apps.observedCfg().Hostname != "" {
+				t.Fatal("the apps node started without an approved answer")
+			}
+			if st := n.m.AppsStatus(); st.Phase != AppsWaiting {
+				t.Errorf("phase %q", st.Phase)
+			}
+		})
 	}
 }
