@@ -130,6 +130,20 @@ spec:
             - name: TS_HOSTNAME
               value: {{ $.Values.tailscale.hostname | quote }}
             {{- end }}
+            {{- /* GOMEMLIMIT = 85% of the memory limit (Mi or Gi), derived so the
+                   Go heap is collected before the kernel OOM-kills both tsnet
+                   nodes. Skipped when the limit has another unit or the
+                   platform already sets GOMEMLIMIT. */}}
+            {{- $lim := toString (default "" .resources.limits.memory) }}
+            {{- if not (hasKey $penv "GOMEMLIMIT") }}
+            {{- if regexMatch "^[0-9]+Mi$" $lim }}
+            - name: GOMEMLIMIT
+              value: {{ printf "%dMiB" (div (mul (trimSuffix "Mi" $lim | int) 85) 100) | quote }}
+            {{- else if regexMatch "^[0-9]+Gi$" $lim }}
+            - name: GOMEMLIMIT
+              value: {{ printf "%dMiB" (div (mul (mul (trimSuffix "Gi" $lim | int) 1024) 85) 100) | quote }}
+            {{- end }}
+            {{- end }}
             - name: TS_STATE_DIR
               value: {{ $.Values.tailscale.stateDir | default "/var/lib/moses-tunnel/tsnet" | quote }}
             {{- /* CHAT-t4l6c.2: when deployed by Moses the platform resolves the

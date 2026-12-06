@@ -1204,3 +1204,86 @@ func TestStatusEndpoint_DoesNotLeakAuthKeyEvenViaContext(t *testing.T) {
 		t.Fatalf("SECURITY: auth key leaked in /status: %s", rec.Body.String())
 	}
 }
+
+// ─── Second address for apps (1.2.0) ─────────────────────────────────────
+
+// The second address is off unless a person switches it on, and the status
+// reports that without any key.
+func TestStatus_AppsNodeOffByDefault(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TS_STATE_DIR", dir)
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	tunnelManager = tunnel.NewManager(tunnel.Config{StateDir: dir, AuthKey: "tskey-fake-DO-NOT-LOG", Hostname: "n1"})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	rec := httptest.NewRecorder()
+	handleStatus(rec, httptest.NewRequest(http.MethodGet, "/api/v1/status", nil))
+	var resp struct {
+		Tunnel tunnel.State             `json:"tunnel"`
+		Config tunnel.RuntimeConfigView `json:"config"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Tunnel.Apps.Enabled || resp.Tunnel.Apps.Phase != tunnel.AppsOff || resp.Config.AppsNode {
+		t.Errorf("second address must default to off: %+v / %+v", resp.Tunnel.Apps, resp.Config)
+	}
+	if resp.Config.AppsHostname != "n1-apps" || resp.Tunnel.Apps.Hostname != "n1-apps" {
+		t.Errorf("default name: %q / %q", resp.Config.AppsHostname, resp.Tunnel.Apps.Hostname)
+	}
+	if strings.Contains(rec.Body.String(), "tskey-") {
+		t.Errorf("status leaks the auth key: %s", rec.Body.String())
+	}
+}
+
+func TestTunnelConfig_PostAppsNodePersists(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TS_STATE_DIR", dir)
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	tunnelManager = tunnel.NewManager(tunnel.Config{StateDir: dir})
+	t.Cleanup(func() { tunnelManager = nil })
+
+	rec := httptest.NewRecorder()
+	handleTunnelConfig(rec, httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/config",
+		strings.NewReader(`{"appsNode":true,"appsHostname":"My-Apps"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST: %d %s", rec.Code, rec.Body.String())
+	}
+	if c := tunnelManager.EffectiveConfig(); !c.AppsNode || c.AppsHostname != "my-apps" {
+		t.Errorf("Manager not refreshed: %+v", c)
+	}
+	rc, err := tunnel.LoadRuntimeConfig(dir)
+	if err != nil || rc.AppsNode == nil || !*rc.AppsNode {
+		t.Errorf("not persisted: %+v %v", rc, err)
+	}
+}
+
+func TestTunnelConfig_PostRejectsBadAppsHostname(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TS_STATE_DIR", dir)
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	tunnelManager = tunnel.NewManager(tunnel.Config{StateDir: dir})
+	t.Cleanup(func() { tunnelManager = nil })
+	for _, bad := range []string{"a.b", "-x", "x-", "has space", "UPPER_case", strings.Repeat("a", 64)} {
+		rec := httptest.NewRecorder()
+		handleTunnelConfig(rec, httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/config",
+			strings.NewReader(`{"appsHostname":"`+bad+`"}`)))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("appsHostname %q: %d, want 400", bad, rec.Code)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "runtime-config.json")); !os.IsNotExist(err) {
+		t.Errorf("a rejected POST must not persist anything (%v)", err)
+	}
+}
+
+// The second node has no route of its own in the control server.
+func TestRoutes_NoAppsNodeControlRoute(t *testing.T) {
+	mux := http.NewServeMux()
+	registerAPIRoutes(mux, "")
+	for _, p := range []string{"/api/v1/apps-node", "/api/v1/tunnel/apps", "/api/v1/tunnel/apps/enable"} {
+		if _, pattern := mux.Handler(httptest.NewRequest(http.MethodGet, p, nil)); pattern != "" {
+			t.Errorf("unexpected control route %q (pattern %q)", p, pattern)
+		}
+	}
+}

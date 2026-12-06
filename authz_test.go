@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/moses-platform/moses-tunnel/internal/config"
 	"github.com/moses-platform/moses-tunnel/internal/tunnel"
@@ -254,4 +256,152 @@ func TestStatic_PanelExplainsMissingOperatorRole(t *testing.T) {
 			t.Errorf("panel text missing %q", want)
 		}
 	}
+}
+
+// ─── Review follow-up 1: the second node's login link ──────────────────────
+
+// loginFunneler is a tailnet-free apps-node funneler that needs a sign-in.
+type loginFunneler struct {
+	stubFunneler
+	url  string
+	done chan struct{}
+}
+
+func (l *loginFunneler) BeginAuth(context.Context, tunnel.Config) error { return nil }
+func (l *loginFunneler) AuthSnapshot(context.Context) tunnel.AuthState {
+	select {
+	case <-l.done:
+		return tunnel.AuthState{Authenticated: true}
+	default:
+		return tunnel.AuthState{InProgress: true, AuthURL: l.url, BackendState: "NeedsLogin"}
+	}
+}
+
+type primaryStub struct{ stubFunneler }
+
+func (primaryStub) Start(context.Context, tunnel.Config) (string, string, net.Listener, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	return "https://p.tailfoo.ts.net", "tailfoo.ts.net", ln, err
+}
+
+const canaryLoginURL = "https://login.tailscale.com/a/CANARY-APPS-LOGIN"
+
+// P1-1: with the apps node waiting for sign-in, the login link is on the
+// operator-gated auth/status route only: never in status (agent-readable), never
+// for an agent-marked call, never in the OpenAPI document.
+func TestAppsLoginLink_OnlyOnOperatorRoute(t *testing.T) {
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	t.Setenv("TS_STATE_DIR", t.TempDir())
+	lf := &loginFunneler{url: canaryLoginURL, done: make(chan struct{})}
+	defer close(lf.done)
+	m := tunnel.NewManager(tunnel.Config{EdgeURL: "http://edge.invalid", StateDir: t.TempDir(), Hostname: "p", AppsNode: true}).
+		WithFunneler(func() tunnel.Funneler { return primaryStub{} }).
+		WithAppsFunneler(func() tunnel.Funneler { return lf }).
+		WithApprovalProbe(func(context.Context, string, string) tunnel.ProbeResult { return tunnel.ProbeApproved })
+	tunnelManager = m
+	t.Cleanup(func() { _ = m.Disable(context.Background()); tunnelManager = nil })
+	if err := m.Enable(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for m.AppsStatus().Phase != tunnel.AppsNeedsLogin && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if m.AppsStatus().Phase != tunnel.AppsNeedsLogin {
+		t.Fatalf("apps node never needed login: %+v", m.AppsStatus())
+	}
+
+	// Status (what agents read): the phase says "needs sign-in", the link is absent.
+	rec := serveControl(t, http.MethodGet, "/api/v1/status", nil)
+	if !strings.Contains(rec.Body.String(), `"needs_login"`) {
+		t.Errorf("status should say the second address needs sign-in: %s", rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "CANARY-APPS-LOGIN") || strings.Contains(rec.Body.String(), "login.tailscale.com") {
+		t.Fatalf("status leaks the apps login link: %s", rec.Body.String())
+	}
+	// The operator route returns it.
+	rec = serveControl(t, http.MethodGet, "/api/v1/tunnel/auth/status", nil)
+	var resp struct {
+		Apps struct {
+			AuthURL string `json:"authURL"`
+		} `json:"apps"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Apps.AuthURL != canaryLoginURL {
+		t.Errorf("operator route: %d %s", rec.Code, rec.Body.String())
+	}
+	// A non-operator (agent-marked call; role missing) is refused and gets no link.
+	rec = serveControl(t, http.MethodGet, "/api/v1/tunnel/auth/status", map[string]string{"X-Moses-MCP-Source": "x"})
+	if rec.Code != http.StatusForbidden || strings.Contains(rec.Body.String(), "CANARY") {
+		t.Errorf("agent call: %d %s", rec.Code, rec.Body.String())
+	}
+	t.Setenv("MOSES_DEPLOYED", "1")
+	t.Setenv("MOSES_TUNNEL_OPERATOR_ROLE", "operator")
+	rec = serveControl(t, http.MethodGet, "/api/v1/tunnel/auth/status", map[string]string{
+		"X-Moses-User-ID": "11111111-1111-4111-8111-111111111111", "X-Moses-Tenant-ID": config.SelfTenantID(),
+	})
+	if rec.Code != http.StatusForbidden || strings.Contains(rec.Body.String(), "CANARY") {
+		t.Errorf("member without the operator role: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestOpenAPI_NeverMentionsAnyLoginLink(t *testing.T) {
+	if strings.Contains(strings.ToLower(string(openapiSpec)), "authurl") {
+		t.Error("openapi.json (agent-visible) must not describe any login-link field")
+	}
+}
+
+// P3-7: switching the second address on or off is logged with the operator id,
+// never with anything else from the request.
+func TestAppsToggle_IsLoggedWithOperatorID(t *testing.T) {
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	useStubManager(t)
+	var buf strings.Builder
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	post := func(body string, hdr map[string]string) {
+		mux := http.NewServeMux()
+		registerAPIRoutes(mux, "")
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/config", strings.NewReader(body))
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		mux.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	uid := "11111111-1111-4111-8111-111111111111"
+	post(`{"appsNode":true,"tsAuthKey":"tskey-SECRET-KEY"}`, map[string]string{"X-Moses-User-ID": uid, "X-Cookie-Ish": "leak"})
+	post(`{"appsNode":false}`, map[string]string{"X-Moses-User-ID": "not-a-uuid <script>"})
+	out := buf.String()
+	for _, want := range []string{"switched on by operator " + uid, "switched off by operator unknown"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log lacks %q:\n%s", want, out)
+		}
+	}
+	for _, bad := range []string{"SECRET", "script", "leak"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("log leaks %q:\n%s", bad, out)
+		}
+	}
+}
+
+// P3-6: the second node's name may not equal the first's.
+func TestTunnelConfig_PostRejectsAppsHostnameEqualToPrimary(t *testing.T) {
+	t.Setenv("MOSES_STRICT_TENANT_CHECK", "false")
+	for body, want := range map[string]int{
+		`{"appsHostname":"Node-One"}`:                 http.StatusBadRequest,
+		`{"hostname":"other","appsHostname":"other"}`: http.StatusBadRequest,
+		`{"appsHostname":"node-two"}`:                 http.StatusOK,
+	} {
+		dir := t.TempDir()
+		t.Setenv("TS_STATE_DIR", dir)
+		t.Setenv("TS_HOSTNAME", "node-one")
+		tunnelManager = tunnel.NewManager(tunnel.Config{StateDir: dir, Hostname: "node-one"})
+		mux := http.NewServeMux()
+		registerAPIRoutes(mux, "")
+		r := httptest.NewRecorder()
+		mux.ServeHTTP(r, httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/config", strings.NewReader(body)))
+		if r.Code != want {
+			t.Errorf("%s: %d, want %d (%s)", body, r.Code, want, r.Body.String())
+		}
+	}
+	tunnelManager = nil
 }

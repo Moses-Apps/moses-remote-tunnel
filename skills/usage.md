@@ -63,13 +63,15 @@ All under `MOSES_BASE_PATH` (bare path when unset). Operator routes
 agent calls:
 
 - `GET  /api/v1/status` — `{ enabled, running, publicURL, provider, tailnet,
-  exposureScope, appPathPrefix, accessMode }` plus a secret-free `config`
+  exposureScope, appPathPrefix, accessMode, apps }` (`apps` = the optional second
+  address: `{ enabled, phase, hostname, publicURL, message }`) plus a secret-free `config`
   view. Never returns the auth key.
 - `GET  /api/v1/tunnel/config` — `{ authKeyConfigured, edgeURLConfigured,
-  edgeURL, hostname, exposureScope, appPathPrefix, accessMode }`. Never
-  returns the key.
+  edgeURL, hostname, exposureScope, appPathPrefix, accessMode, appsNode,
+  appsHostname }`. Never returns the key.
 - `POST /api/v1/tunnel/config` — persist runtime config; body `{ tsAuthKey?,
-  edgeURL?, hostname?, exposureScope?, appPathPrefix?, accessMode? }`, merged
+  edgeURL?, hostname?, exposureScope?, appPathPrefix?, accessMode?, appsNode?,
+  appsHostname? }`, merged
   (only supplied fields update). `exposureScope` must be `platform` or `app`;
   `app` scope requires an `/apps/...` `appPathPrefix` or the save is rejected
   `400`. `accessMode` must be `funnel` or `tailnet`; an unrecognised value is
@@ -83,12 +85,26 @@ agent calls:
 - `POST /api/v1/tunnel/auth/start` — begin **interactive** Tailscale login: a
   tsnet node is started with no pre-set auth key and a login URL is surfaced.
 - `GET  /api/v1/tunnel/auth/status` — poll the interactive-login state
-  (`{ inProgress, authURL, backendState, authenticated }`).
+  (`{ auth: { inProgress, authURL, backendState, authenticated }, apps: { authURL? } }`;
+  `apps.authURL` is the second address's login link, only here, never in status).
 - `GET  /health`, `GET /api/openapi.json` — probe + discovery hook.
 
 The operator endpoints enforce the agent refusal, the gateway-identity check
 and the tenant cross-check; a mismatched `X-Moses-Tenant-ID` returns 403 before
 anything is touched.
+
+## The second address (apps), 1.2.0
+
+Optional and **off by default**: a second tsnet node (`<node>-apps`) that
+serves only the host-guarded reverse proxy to the Moses edge, so Moses can give
+apps an address of their own. A person switches it on in the panel
+(`appsNode`). It starts only after the first address is approved in Moses (the
+app asks the edge for `/` with that Host; 2xx = approved, 403/404 = not yet; anything else is "no clear answer" and changes nothing; two refusals in a row switch a running node off), and the person
+then approves the second address in Moses as *Apps for <first address>*. If it
+cannot start, the first address keeps serving and the panel says why. It has no
+control panel and no API of this app. Agents do not operate it (same rule as
+everything else here). Do not describe the second address as working until
+`apps.phase` is `up`.
 
 ## Interactive Tailscale auth (no key to paste)
 
@@ -125,6 +141,8 @@ be (re)configured from its UI without a `helm upgrade`.
   `registerAPIRoutes` is the single source of truth for routes.
 - `internal/tunnel/` — the tunnel itself:
   - `tunnel.go` — `Manager` (enable/disable lifecycle) + the reverse proxy.
+  - `appsnode.go` — the optional second node: naming, state sub-directory,
+    approval gate, supervision, plain-word errors.
   - `tsnet.go` — the **only** file importing `tailscale.com/tsnet`. Everything
     else works against the `Funneler` interface, which keeps tests
     tailnet-free.

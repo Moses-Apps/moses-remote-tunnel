@@ -1,6 +1,6 @@
 {
   "name": "moses-tunnel",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "displayName": "Moses Tunnel — Remote Access",
   "description": "Securely exposes this Moses install to the public internet through a Tailscale Funnel reverse tunnel. Enable it to reach your workspaces and apps from anywhere on a stable https URL; disable it to take the platform back off the public internet.",
   "appType": "hybrid",
@@ -42,7 +42,7 @@
       "ingress": { "enabled": true },
       "resources": {
         "cpu": { "request": "100m", "limit": "200m" },
-        "memory": { "request": "128Mi", "limit": "256Mi" }
+        "memory": { "request": "128Mi", "limit": "384Mi" }
       }
     }
   },
@@ -59,13 +59,13 @@
       "enabled": true,
       "schedule": "0 4 * * 1",
       "configPath": "renovate.json",
-      "context": "Single Go binary: HTTP control panel + an embedded Tailscale Funnel node (tailscale.com/tsnet) + a reverse proxy to the in-cluster Moses edge. Keep the tailscale.com module and the Go toolchain (go.mod + Dockerfile golang image) current together — tailscale.com raises the required Go version. The control-panel frontend is plain HTML/CSS/JS embedded at build time with no third-party origins."
+      "context": "Single Go binary: HTTP control panel + an embedded Tailscale Funnel node (tailscale.com/tsnet) + a reverse proxy to the in-cluster Moses edge, plus an optional second node (an address for apps). Keep the tailscale.com module and the Go toolchain (go.mod + Dockerfile golang image) current together — tailscale.com raises the required Go version. The control-panel frontend is plain HTML/CSS/JS embedded at build time with no third-party origins."
     },
     "logMonitor": {
       "enabled": true,
       "lookbackMinutes": 15,
       "minErrorCount": 5,
-      "context": "Connector app exposing Moses via a Tailscale Funnel tunnel. Common errors: tsnet failing to join the tailnet (bad or expired TS_AUTHKEY), Funnel not enabled in the Tailscale admin console, an unreachable MOSES_EDGE_URL, or a missing/unwritable tsnet state volume. The startup log line tunnel: no node state on a restart means the state volume was lost (new node, new hostname suffix)."
+      "context": "Connector app exposing Moses via a Tailscale Funnel tunnel. Common errors: the optional second node failing to start (Funnel not allowed for it in the tailnet policy, a single-use auth key), tsnet failing to join the tailnet (bad or expired TS_AUTHKEY), Funnel not enabled in the Tailscale admin console, an unreachable MOSES_EDGE_URL, or a missing/unwritable tsnet state volume. The startup log line tunnel: no node state on a restart means the state volume was lost (new node, new hostname suffix)."
     }
   }
 }

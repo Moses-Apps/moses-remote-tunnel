@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"testing"
@@ -233,5 +234,80 @@ func TestChart_OperatorRoleDefaultsToOperator(t *testing.T) {
 	}
 	if v, ok := envValue(appDeployment(t, renderChart(t, "access.operatorRole=")), "MOSES_TUNNEL_OPERATOR_ROLE"); !ok || v != "" {
 		t.Errorf("opt-out: MOSES_TUNNEL_OPERATOR_ROLE = %q (present %v), want present and empty", v, ok)
+	}
+}
+
+// The memory the platform reads from moses-app.config.json and the chart's own
+// value must agree, and must leave room for two tsnet nodes (estimate: 384Mi).
+func TestMemoryLimitAgreesBetweenConfigAndChart(t *testing.T) {
+	rawCfg, err := os.ReadFile("moses-app.config.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Services map[string]struct {
+			Resources struct {
+				Memory struct{ Request, Limit string } `json:"memory"`
+			} `json:"resources"`
+		} `json:"services"`
+	}
+	if err := json.Unmarshal(rawCfg, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	rawVals, err := os.ReadFile("helm/values.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vals struct {
+		Services []struct {
+			Name      string `yaml:"name"`
+			Resources struct {
+				Limits   map[string]string `yaml:"limits"`
+				Requests map[string]string `yaml:"requests"`
+			} `yaml:"resources"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(rawVals, &vals); err != nil {
+		t.Fatal(err)
+	}
+	app := cfg.Services["app"].Resources.Memory
+	for _, s := range vals.Services {
+		if s.Name != "app" {
+			continue
+		}
+		if s.Resources.Limits["memory"] != app.Limit || s.Resources.Requests["memory"] != app.Request {
+			t.Errorf("memory request/limit differ: chart %s/%s, app config %s/%s",
+				s.Resources.Requests["memory"], s.Resources.Limits["memory"], app.Request, app.Limit)
+		}
+		if s.Resources.Limits["memory"] == "256Mi" {
+			t.Errorf("256Mi was sized for ONE tsnet node; two nodes need more (see values.yaml)")
+		}
+		return
+	}
+	t.Fatal("no app service in helm/values.yaml")
+}
+
+// GOMEMLIMIT is derived from the chart's own memory limit (85%), not a second
+// hand-set number.
+func TestChart_GoMemLimitDerivedFromLimit(t *testing.T) {
+	d := appDeployment(t, renderChart(t))
+	got, ok := envValue(d, "GOMEMLIMIT")
+	if !ok || got != "326MiB" { // 85% of 384Mi
+		t.Errorf("GOMEMLIMIT = %q (present %v), want 326MiB (85%% of the 384Mi limit)", got, ok)
+	}
+	var vals struct {
+		Services []struct {
+			Resources struct {
+				Limits   map[string]string `yaml:"limits"`
+				Requests map[string]string `yaml:"requests"`
+			} `yaml:"resources"`
+		} `yaml:"services"`
+	}
+	raw, _ := os.ReadFile("helm/values.yaml")
+	if err := yaml.Unmarshal(raw, &vals); err != nil {
+		t.Fatal(err)
+	}
+	if r := vals.Services[0].Resources; r.Limits["memory"] != "384Mi" || r.Requests["memory"] != "128Mi" {
+		t.Errorf("memory request/limit = %s/%s, want 128Mi/384Mi", r.Requests["memory"], r.Limits["memory"])
 	}
 }

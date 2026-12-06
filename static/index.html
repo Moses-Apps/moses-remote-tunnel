@@ -71,6 +71,27 @@
         <p class="propose-status" id="propose-status" role="status" aria-live="polite" hidden></p>
       </section>
 
+      <!-- Second address for apps (optional, off by default) ----------------- -->
+      <section class="card" id="apps-card" hidden>
+        <h2>Second address for apps</h2>
+        <p class="note-text">
+          Optional. Gives your apps an address of their own next to the one
+          above. It starts only after you have approved the first address in
+          Moses.
+        </p>
+        <label class="check-confirm">
+          <input type="checkbox" id="apps-toggle">
+          <span>Also serve my apps on a second address</span>
+        </label>
+        <p class="step-status" id="apps-status" role="status" aria-live="polite"></p>
+        <div class="url-row" id="apps-url-row" hidden>
+          <a class="url-link mono" id="apps-url" target="_blank" rel="noopener noreferrer">&mdash;</a>
+          <button class="btn-copy" id="apps-copy" type="button" title="Copy the second address">Copy</button>
+        </div>
+        <p class="propose-status warn" id="apps-approve" hidden></p>
+        <a class="auth-link" id="apps-auth-link" href="#" target="_blank" rel="noopener noreferrer" hidden>Open the Tailscale login page for the second address</a>
+      </section>
+
       <!-- ═══ GUIDED SETUP — numbered steps ═══════════════════════════════ -->
       <p class="note-text role-notice" id="role-notice" role="status" hidden></p>
       <section class="card setup-card" id="setup-card" hidden>
