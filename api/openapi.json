@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Moses Tunnel Connector API",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "description": "Read-only status API for the Moses Tunnel connector, which provides remote access to a Moses install through an embedded Tailscale node. Only harmless reads are published here, so agents see them as App Tools. Opening, closing or reconfiguring remote access, and the Tailscale login link, are operated by a person in the connector's control panel and are deliberately NOT listed (the connector also refuses agent-marked calls to them). The Tailscale auth key is never returned."
   },
   "paths": {
@@ -152,6 +152,18 @@
               "tailnet"
             ],
             "description": "Access mode the running connector was started with: \"funnel\" (public internet) or \"tailnet\" (the user's Tailscale network only)."
+          },
+          "apps": {
+            "type": "object",
+            "description": "The optional second node (an address for apps). Secret-free.",
+            "properties": {
+              "enabled": { "type": "boolean" },
+              "phase": { "type": "string", "enum": ["off", "waiting", "starting", "needs_login", "up", "error"] },
+              "hostname": { "type": "string" },
+              "publicURL": { "type": "string" },
+              "authURL": { "type": "string" },
+              "message": { "type": "string" }
+            }
           }
         }
       },
@@ -194,7 +206,9 @@
               "tailnet"
             ],
             "description": "Resolved access mode: \"funnel\" exposes the connector on the public internet via Tailscale Funnel; \"tailnet\" keeps it on the user's Tailscale network only."
-          }
+          },
+          "appsNode": { "type": "boolean", "description": "Whether the optional second address (apps) is switched on." },
+          "appsHostname": { "type": "string", "description": "Node name the second address uses (default <first node>-apps)." }
         }
       },
       "Error": {

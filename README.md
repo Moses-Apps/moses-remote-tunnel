@@ -51,7 +51,7 @@ Set up your **AI-provider OAuth** (Claude, Codex, Gemini, …) from the **local 
 
 ## Compatibility
 
-Release **1.1.0** is written against the current Moses platform and needs:
+Release **1.2.0** is written against the current Moses platform and needs:
 
 - **App model:** `templateApiVersion: moses-manager.eu/v1`; the pod gets its wiring as `.Values.env` / `.Values.globalEnv` (both are consumed, every name rendered once) and serves under `MOSES_BASE_PATH`.
 - **Apps origin:** the panel is embedded in a sandboxed iframe on the separate apps origin. Every request is built from `<base href>`; no third-party origins (fonts and the QR generator are local); no reliance on `window.top`, Moses cookies or the Moses CSRF token. Because of that origin split the panel **cannot request remote-access approval itself**: it shows the hostname an admin must add and approve under *Remote Access* in Moses. (TODO: switch to the platform's app-side approval request once it exists.)
@@ -61,7 +61,7 @@ Release **1.1.0** is written against the current Moses platform and needs:
 - **Network (tsnet):** egress to DNS and HTTPS (443) to Tailscale's control plane and DERP relays; UDP (STUN 3478, direct WireGuard) is optional — without it traffic uses DERP over 443. Egress to the Moses edge service named by `MOSES_EDGE_URL`.
 - **Toolchain:** Go 1.27.4, `tailscale.com` v1.106.1; runtime image `alpine:3.24.4`.
 
-### Known limitations of 1.1.0 (read before enabling remote access)
+### Known limitations of 1.2.0 (read before enabling remote access)
 
 - **(a) The public name returns "not found" until an admin approves it.** The Moses edge only routes hostnames on its remote-access allowlist. After the tunnel is up, an admin has to add the `*.ts.net` hostname shown in the panel under **Remote Access** in Moses (`RemoteAccessPanel.tsx`, tenant admin) and approve it. Without that, requests for the public name get a 404 from the edge, by design.
 - **(b) The panel cannot request that approval automatically yet.** Apps run on a separate origin without a Moses session, so the panel only shows the hostname to add. An app-side request needs a platform route that does not exist yet.
@@ -71,6 +71,17 @@ Release **1.1.0** is written against the current Moses platform and needs:
 - **Logs:** the chart sets `TS_NO_LOGS_NO_SUPPORT=true`, so tsnet uploads no node logs to Tailscale. Set `tailscale.uploadLogs: true` to opt out of that.
 - **Path scope:** in `app` scope the connector refuses paths with dot segments, encoded slashes/dots/backslashes, `;`, `//`, control characters or double encoding (404) and forwards only the cleaned path, on a path-segment boundary.
 - **Host:** the funnel handler accepts only the node's exact public name (optionally `:443`), rejects absolute-form targets and a foreign TLS SNI with 421, forwards that bare name as `Host`, and drops client headers whose name contains `_`, restricts client `Connection` tokens to `upgrade`/`keep-alive`/`close` (WebSockets keep working), refuses paths that are not valid UTF-8 (e.g. `%c0%ae`), drops client `X-Forwarded-*`, `Forwarded`, `X-Original-*`, `X-Envoy-*` and `X-Moses-*` headers (it sets `X-Forwarded-Proto` itself).
+
+### What changed in 1.2.0
+
+- **A second address for apps (optional, off by default).** A second Tailscale node of this same app, named `<first node>-apps` by default, so Moses can serve your apps on an address of their own. Switch it on in the panel (*Second address for apps*). Nothing changes for an install that does not: a 1.1.0 install upgrades to the same single node. The setting is stored by the app (`appsNode` in `runtime-config.json`); there is no new environment variable.
+- **It starts only after the first address is approved in Moses.** The app cannot be told that; it asks the Moses edge for `/` with the first address as `Host` (exactly what a visitor does) and treats a 2xx/3xx answer as approved (an unapproved name gets 404). Until then the panel says it is waiting. No platform API is called.
+- **Then approve the second address in Moses as *Apps for <first address>*.** The first request that arrives on it raises the usual pending remote-access item.
+- **Same rules on both nodes.** Each node has its own exact host guard (only its own name; the other node's name, the Moses host, an IP or an empty Host get `421` before anything is forwarded), forwards the public `Host` unchanged to `MOSES_EDGE_URL`, and handles client headers exactly as before. The apps node serves only that proxy: no control panel and no API of this app on it.
+- **The first address is never taken down by the second.** If the second node cannot start (no reusable auth key, Funnel not allowed for it in the tailnet policy, HTTPS certificates off) the panel says what to do in plain words and the app retries slowly; a crash in it is contained. It stays off while sharing is limited to one app.
+- **Same access mode, same auth.** The second node uses the first one's access mode (Funnel or tailnet) and the same auth key; with interactive sign-in it needs its own sign-in link (shown in the panel). An auth key must be **reusable** to enrol two nodes. Funnel must be allowed for both nodes in your tailnet policy.
+- **State and memory.** The second node keeps its identity in the `apps` sub-directory of the existing state volume (no extra volume). The memory limit default goes from 256 Mi to 384 Mi (estimate, not measured; `services[0].resources` in `helm/values.yaml`).
+- Not verified by the maintainers: two `tsnet.Server`s in one process with Funnel on both, certificates for both, and the real memory use need a real Tailscale account; see the release notes of this version for the spike.
 
 ### What changed in 1.1.0
 
@@ -154,6 +165,7 @@ moses-tunnel/
 │   └── tunnel/               # the tunnel + reverse proxy
 │       ├── tunnel.go         # Manager: enable/disable, reverse proxy
 │       ├── tsnet.go          # the only file importing tailscale.com/tsnet
+│       ├── appsnode.go       # optional second node (apps address): gate, guard, supervision
 │       ├── config.go         # env wiring + persisted runtime config + URL helper
 │       ├── tunnel_test.go    # incl. Host-preservation acceptance test
 │       └── config_test.go
@@ -178,9 +190,9 @@ All registered under `MOSES_BASE_PATH` (collapses to the bare path for standalon
 
 | Method | Path | Description |
 |---|---|---|
-| `GET`  | `/api/v1/status` | Connector uptime + a secret-free tunnel snapshot `{ enabled, running, publicURL, provider, tailnet, exposureScope, appPathPrefix, accessMode }` + the secret-free runtime-config view. |
-| `GET`  | `/api/v1/tunnel/config` | Secret-free runtime-config view: `{ authKeyConfigured, edgeURLConfigured, edgeURL, hostname, exposureScope, appPathPrefix, accessMode }`. Never the auth key. |
-| `POST` | `/api/v1/tunnel/config` *(operator)* | Persist runtime config — JSON `{ tsAuthKey?, edgeURL?, hostname?, exposureScope?, appPathPrefix?, accessMode? }`, merged. Reconfigures the connector with no redeploy. `app` scope requires an `/apps/...` `appPathPrefix`; `accessMode` must be `funnel` or `tailnet`. |
+| `GET`  | `/api/v1/status` | Connector uptime + a secret-free tunnel snapshot `{ enabled, running, publicURL, provider, tailnet, exposureScope, appPathPrefix, accessMode, apps: { enabled, phase, hostname, publicURL, authURL?, message } }` + the secret-free runtime-config view. |
+| `GET`  | `/api/v1/tunnel/config` | Secret-free runtime-config view: `{ authKeyConfigured, edgeURLConfigured, edgeURL, hostname, exposureScope, appPathPrefix, accessMode, appsNode, appsHostname }`. Never the auth key. |
+| `POST` | `/api/v1/tunnel/config` *(operator)* | Persist runtime config — JSON `{ tsAuthKey?, edgeURL?, hostname?, exposureScope?, appPathPrefix?, accessMode?, appsNode?, appsHostname? }`, merged (`appsNode` switches the second address on or off live). Reconfigures the connector with no redeploy. `app` scope requires an `/apps/...` `appPathPrefix`; `accessMode` must be `funnel` or `tailnet`. |
 | `GET`  | `/api/v1/tunnel/edge-detect` *(operator)* | Auto-detect the in-cluster Moses edge URL — `{ detected, source, edgeURL, label }`. |
 | `POST` | `/api/v1/tunnel/auth/start` *(operator)* | Begin interactive Tailscale login; returns the login URL. |
 | `GET`  | `/api/v1/tunnel/auth/status` *(operator; carries the login link)* | Poll the interactive-login state — `{ inProgress, authURL, backendState, authenticated }`. |

@@ -448,7 +448,7 @@ func withEmbeddingHeaders(next http.Handler) http.Handler {
 
 // appVersion is reported by GET /api/v1/status; keep it equal to the version in
 // moses-app.config.json and api/openapi.json.
-const appVersion = "1.1.0"
+const appVersion = "1.2.0"
 
 var startTime = time.Now()
 
@@ -594,6 +594,10 @@ type tunnelConfigRequest struct {
 	ExposureScope *string `json:"exposureScope,omitempty"`
 	AppPathPrefix *string `json:"appPathPrefix,omitempty"`
 	AccessMode    *string `json:"accessMode,omitempty"`
+	// AppsNode switches the second node (an address for apps) on or off.
+	AppsNode *bool `json:"appsNode,omitempty"`
+	// AppsHostname optionally names the second node; "" restores the default.
+	AppsHostname *string `json:"appsHostname,omitempty"`
 }
 
 // runtimeConfigView builds the secret-free runtime-config view from the
@@ -714,6 +718,16 @@ func handleTunnelConfigSave(w http.ResponseWriter, r *http.Request) {
 		}
 		req.AccessMode = &v
 	}
+	// AppsHostname: one DNS label or empty (restore the default name).
+	if req.AppsHostname != nil {
+		v := strings.ToLower(strings.TrimSpace(*req.AppsHostname))
+		if v != "" && !tunnel.ValidAppsHostname(v) {
+			writeTunnelError(w, http.StatusBadRequest,
+				"appsHostname must be one name of lower-case letters, digits and hyphens (up to 63 characters)")
+			return
+		}
+		req.AppsHostname = &v
+	}
 
 	if tunnelManager == nil {
 		writeServerError(w, "tunnel manager not initialised")
@@ -739,6 +753,8 @@ func handleTunnelConfigSave(w http.ResponseWriter, r *http.Request) {
 		ExposureScope: req.ExposureScope,
 		AppPathPrefix: req.AppPathPrefix,
 		AccessMode:    req.AccessMode,
+		AppsNode:      req.AppsNode,
+		AppsHostname:  req.AppsHostname,
 	}
 	merged, err := tunnel.SaveRuntimeConfig(stateDir, patch)
 	if err != nil {
@@ -753,6 +769,11 @@ func handleTunnelConfigSave(w http.ResponseWriter, r *http.Request) {
 	// field the user did not set.
 	effective := tunnel.ApplyRuntimeConfig(tunnel.EnvConfig(), merged)
 	tunnelManager.SetConfig(effective)
+	if req.AppsNode != nil || req.AppsHostname != nil {
+		// The second node follows the switch live (starts, stops or renames); it
+		// never touches the primary.
+		tunnelManager.ReconcileAppsNode()
+	}
 
 	writeConfigResult(w, http.StatusOK)
 }

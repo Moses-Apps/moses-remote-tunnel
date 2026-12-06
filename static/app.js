@@ -32,6 +32,15 @@
     btnCopy: document.getElementById('btn-copy'),
     qr: document.getElementById('qr'),
     qrCaption: document.getElementById('qr-caption'),
+    // Second address for apps.
+    appsCard: document.getElementById('apps-card'),
+    appsToggle: document.getElementById('apps-toggle'),
+    appsStatus: document.getElementById('apps-status'),
+    appsUrlRow: document.getElementById('apps-url-row'),
+    appsUrl: document.getElementById('apps-url'),
+    appsCopy: document.getElementById('apps-copy'),
+    appsApprove: document.getElementById('apps-approve'),
+    appsAuthLink: document.getElementById('apps-auth-link'),
     // Step 1 — interactive auth.
     step1Mark: document.getElementById('step-1-mark'),
     step1Status: document.getElementById('step-1-status'),
@@ -319,7 +328,53 @@
       renderProposeStatus('');
     }
 
+    renderApps(tunnel);
     renderSteps();
+  }
+
+  // renderApps paints the optional second address (apps). Everything comes from
+  // tunnel.apps; text goes in with textContent, and the login link is only used
+  // when it is an https URL.
+  var APPS_LABEL = {
+    off: 'Off.',
+    waiting: 'Waiting',
+    starting: 'Starting',
+    needs_login: 'Needs sign-in',
+    up: 'Up',
+    error: 'Could not start',
+  };
+  function renderApps(tunnel) {
+    var a = (tunnel && tunnel.apps) || { phase: 'off' };
+    if (!el.appsCard) return;
+    el.appsCard.hidden = false;
+    if (el.appsToggle) el.appsToggle.checked = !!a.enabled;
+    var phase = a.phase || 'off';
+    var head = APPS_LABEL[phase] || phase;
+    var text = a.enabled
+      ? head + (a.message && phase !== 'up' ? ' — ' + a.message : '')
+      : 'Off. Your apps open through the address above.';
+    if (a.enabled && !state.running && phase === 'off') {
+      text = 'Starts after remote access is switched on.';
+    }
+    if (el.appsStatus) el.appsStatus.textContent = text;
+    var up = a.enabled && phase === 'up' && a.publicURL;
+    if (el.appsUrlRow) el.appsUrlRow.hidden = !up;
+    if (up) {
+      el.appsUrl.textContent = a.publicURL;
+      el.appsUrl.href = a.publicURL;
+    }
+    if (el.appsApprove) {
+      el.appsApprove.hidden = !up;
+      if (up) {
+        el.appsApprove.textContent =
+          'Approve the second address in Moses as \u201cApps for ' + hostnameFromURL(tunnel.publicURL) + '\u201d.';
+      }
+    }
+    if (el.appsAuthLink) {
+      var ok = a.enabled && phase === 'needs_login' && /^https:\/\//.test(a.authURL || '');
+      el.appsAuthLink.hidden = !ok;
+      if (ok) el.appsAuthLink.href = a.authURL;
+    }
   }
 
   // ── data flow ──────────────────────────────────────────────────────────
@@ -357,7 +412,7 @@
           "' role for this app: open this app's \u22ef menu in Moses \u2192 Access & sharing \u2192 App Roles, and give yourself the role.";
     }
     if (!can) {
-      [el.btnToggle, el.btnConnectTS, el.btnSave].forEach(function (b) {
+      [el.btnToggle, el.btnConnectTS, el.btnSave, el.appsToggle].forEach(function (b) {
         if (b) b.disabled = true;
       });
     }
@@ -626,6 +681,30 @@
 
   // ── wiring ─────────────────────────────────────────────────────────────
   el.btnToggle.addEventListener('click', toggle);
+
+  // Second address for apps: the switch is a normal runtime-config save; the
+  // connector starts or stops the second node live and never touches the first.
+  if (el.appsToggle) {
+    el.appsToggle.addEventListener('change', function () {
+      var want = el.appsToggle.checked;
+      el.appsToggle.disabled = true;
+      saveConfig({ appsNode: want }, false).then(function (ok) {
+        if (!ok) el.appsToggle.checked = !want;
+        el.appsToggle.disabled = false;
+        refresh();
+      });
+    });
+  }
+  if (el.appsCopy) {
+    el.appsCopy.addEventListener('click', function () {
+      var v = el.appsUrl && el.appsUrl.textContent;
+      if (!v || !navigator.clipboard) return;
+      navigator.clipboard.writeText(v).then(function () {
+        el.appsCopy.textContent = 'Copied';
+        setTimeout(function () { el.appsCopy.textContent = 'Copy'; }, 1500);
+      }).catch(function () {});
+    });
+  }
   if (el.btnConnectTS) el.btnConnectTS.addEventListener('click', connectTailscale);
   if (el.btnSave) el.btnSave.addEventListener('click', saveFromForm);
 

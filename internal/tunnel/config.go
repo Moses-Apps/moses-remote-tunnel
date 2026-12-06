@@ -160,6 +160,11 @@ type RuntimeConfig struct {
 	// the public internet) or "tailnet" (the tailnet only — private). It is
 	// orthogonal to ExposureScope.
 	AccessMode *string `json:"accessMode,omitempty"`
+	// AppsNode records the operator's opt-in to the second node (an address
+	// for apps). Absent (every 1.1.0 file) means off.
+	AppsNode *bool `json:"appsNode,omitempty"`
+	// AppsHostname optionally overrides the second node's name.
+	AppsHostname *string `json:"appsHostname,omitempty"`
 }
 
 // RuntimeConfigView is the secret-free projection of the persisted runtime
@@ -184,6 +189,11 @@ type RuntimeConfigView struct {
 	AppPathPrefix string `json:"appPathPrefix"`
 	// AccessMode is the resolved access mode ("funnel" or "tailnet").
 	AccessMode string `json:"accessMode"`
+	// AppsNode is the opt-in to the second node (an address for apps).
+	AppsNode bool `json:"appsNode"`
+	// AppsHostname is the node name the second address will use (the default
+	// "<primary>-apps" when not overridden).
+	AppsHostname string `json:"appsHostname"`
 }
 
 // runtimeConfigPath returns the absolute path of the persisted runtime-config
@@ -289,6 +299,12 @@ func mergeRuntimeConfig(base, patch RuntimeConfig) RuntimeConfig {
 	if patch.AccessMode != nil {
 		merged.AccessMode = patch.AccessMode
 	}
+	if patch.AppsNode != nil {
+		merged.AppsNode = patch.AppsNode
+	}
+	if patch.AppsHostname != nil {
+		merged.AppsHostname = patch.AppsHostname
+	}
 	return merged
 }
 
@@ -355,6 +371,12 @@ func ApplyRuntimeConfig(env Config, rc RuntimeConfig) Config {
 		// mode, so the file layer always yields a valid access mode.
 		out.AccessMode = NormalizeAccessMode(*rc.AccessMode)
 	}
+	if rc.AppsNode != nil {
+		out.AppsNode = *rc.AppsNode
+	}
+	if rc.AppsHostname != nil {
+		out.AppsHostname = strings.ToLower(strings.TrimSpace(*rc.AppsHostname))
+	}
 	// Defence in depth: an env layer that never set a scope still resolves
 	// to a valid one.
 	if out.ExposureScope == "" {
@@ -393,6 +415,8 @@ func BuildRuntimeConfigView(effective Config) RuntimeConfigView {
 		ExposureScope:     NormalizeScope(effective.ExposureScope),
 		AppPathPrefix:     NormalizeAppPathPrefix(effective.AppPathPrefix),
 		AccessMode:        NormalizeAccessMode(effective.AccessMode),
+		AppsNode:          effective.AppsNode,
+		AppsHostname:      AppsHostname(effective),
 	}
 }
 

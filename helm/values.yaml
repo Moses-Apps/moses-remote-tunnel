@@ -42,7 +42,10 @@ tailscale:
   # hostname — tailnet node name. Empty -> the connector derives
   # "<app slug>-<tenant8>" (tsnet would otherwise call the node "server").
   hostname: ""
-  # stateDir — tsnet state directory; the PVC is mounted here.
+  # stateDir — tsnet state directory; the PVC is mounted here. The optional
+  # second node (an address for apps, switched on in the panel) keeps its
+  # identity in the "apps" sub-directory of this same volume — no extra PVC,
+  # no extra value.
   stateDir: "/var/lib/moses-tunnel/tsnet"
   # state persistent volume for the tsnet node identity.
   state:
@@ -135,13 +138,20 @@ services:
       pullPolicy: IfNotPresent
     port: 8080
     replicas: 1
+    # Memory: two tsnet nodes run in this one process when the optional second
+    # address (apps) is switched on. ESTIMATE, not measured: an embedded tsnet
+    # node idles around 40-70 MiB resident (Go runtime, WireGuard, netstack,
+    # control/DERP clients), so two nodes plus the proxy are ~100-170 MiB idle
+    # and more under load. 256 Mi leaves little headroom for that; 384 Mi is the
+    # default until the owner's spike records the real number (see the 1.2.0
+    # notes in README.md). Lower it only with that measurement.
     resources:
       limits:
         cpu: "200m"
-        memory: "256Mi"
+        memory: "384Mi"
       requests:
         cpu: "100m"
-        memory: "128Mi"
+        memory: "192Mi"
     healthCheck:
       enabled: true
       path: /health

@@ -20,6 +20,10 @@
 //     terminates HTTPS itself using the node's <node>.<tailnet>.ts.net
 //     certificate so Moses's Secure / SameSite=None cookies hold.
 //
+// OPTIONAL SECOND NODE (1.2.0, appsnode.go): a second tsnet node serving only
+// the host-guarded proxy, off unless switched on, started only after the primary
+// is up and approved in Moses, and never able to take the primary down.
+//
 // The access mode and the exposure scope (ScopePlatform vs ScopeApp) are
 // INDEPENDENT axes: any of the four combinations is valid and the scoped
 // reverse proxy is applied identically in both modes.
@@ -45,6 +49,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Provider names the tunnel backend. The connector always rides a Tailscale
@@ -92,6 +97,13 @@ type Config struct {
 	// (the tailnet only — private, reachable solely by the user's own
 	// Tailscale devices). It is orthogonal to ExposureScope.
 	AccessMode string
+	// AppsNode switches the optional SECOND node (an address for apps) on. Off
+	// by default; persisted by the panel in the runtime config (no env var).
+	// See appsnode.go.
+	AppsNode bool
+	// AppsHostname overrides the second node's name; empty means
+	// "<primary>-apps".
+	AppsHostname string
 }
 
 // Funneler abstracts the tsnet node so the Manager can be unit-tested
@@ -153,6 +165,9 @@ type State struct {
 	// (public internet) or AccessTailnet (the tailnet only). Empty before the
 	// first Enable.
 	AccessMode string `json:"accessMode,omitempty"`
+	// Apps is the secret-free state of the optional second node (an address
+	// for apps). Its phase is "off" unless the operator switched it on.
+	Apps AppsState `json:"apps"`
 }
 
 // AuthState is a secret-free snapshot of an in-progress interactive Tailscale
@@ -209,6 +224,15 @@ type Manager struct {
 	// human already consented to. Kept as a hook so the tunnel package stays
 	// I/O-free and unit-testable. Invoked OUTSIDE m.mu.
 	persistEnabled func(bool)
+
+	// The optional second node (appsnode.go). apps/appsSup are guarded by mu;
+	// the supervision loop is started and stopped only under opMu.
+	apps        AppsState
+	appsSup     *appsSupervisor
+	appsNewFunc func() Funneler // nil → newFunc
+	probe       ApprovalProbe   // nil → edgeApprovalProbe
+	appsPoll    time.Duration   // 0 → 15s
+	appsBackoff time.Duration   // 0 → 30s
 }
 
 // NewManager builds a Manager from cfg. The tsnet-backed Funneler is created
@@ -296,6 +320,7 @@ func (m *Manager) Status() State {
 		ExposureScope: m.runScope,
 		AppPathPrefix: m.runPrefix,
 		AccessMode:    m.runMode,
+		Apps:          m.appsSnapshotLocked(),
 	}
 }
 
@@ -425,6 +450,8 @@ func (m *Manager) Enable(ctx context.Context) error {
 			log.Printf("tunnel: reverse proxy stopped: %v", err)
 		}
 	}()
+	// The optional second node starts only now that the primary is serving.
+	m.reconcileAppsLocked()
 	return nil
 }
 
@@ -453,6 +480,9 @@ func (m *Manager) teardown(ctx context.Context, persistOff bool) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
+	// The second node goes first: it only exists while the primary does.
+	m.stopAppsLocked()
+
 	m.mu.Lock()
 	m.enabled = false
 	srv := m.srv
@@ -470,6 +500,7 @@ func (m *Manager) teardown(ctx context.Context, persistOff bool) error {
 	m.runScope = ""
 	m.runPrefix = ""
 	m.runMode = ""
+	m.apps = AppsState{Enabled: m.cfg.AppsNode, Phase: AppsOff, Hostname: AppsHostname(m.cfg)}
 	m.mu.Unlock()
 
 	if persistOff && persist != nil {

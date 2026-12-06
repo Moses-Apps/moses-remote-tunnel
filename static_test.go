@@ -90,3 +90,28 @@ func TestAppConfig_ValidAndVersionsAgree(t *testing.T) {
 		t.Errorf("openapi info.version = %q (err %v), want %s", spec.Info.Version, err, appVersion)
 	}
 }
+
+// The second-address card: its text goes in as text, its login link is only
+// used when it is https, and the approval sentence names the first address.
+func TestStatic_AppsCard(t *testing.T) {
+	html, js := readStatic(t, "index.html"), readStatic(t, "app.js")
+	for _, id := range []string{"apps-card", "apps-toggle", "apps-status", "apps-url", "apps-approve", "apps-auth-link"} {
+		if !strings.Contains(html, `id="`+id+`"`) {
+			t.Errorf("index.html lacks #%s", id)
+		}
+	}
+	i := strings.Index(js, "function renderApps")
+	j := strings.Index(js, "// ── data flow")
+	if i < 0 || j < i {
+		t.Fatal("renderApps not found")
+	}
+	body := js[i:j]
+	if strings.Contains(body, "innerHTML") {
+		t.Error("renderApps must not use innerHTML")
+	}
+	for _, want := range []string{"Apps for ", `/^https:\/\//`, "tunnel.apps"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("renderApps lacks %q", want)
+		}
+	}
+}
