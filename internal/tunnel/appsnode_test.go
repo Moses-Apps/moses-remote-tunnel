@@ -454,7 +454,7 @@ func TestAppsNode_FailureLeavesPrimaryServing(t *testing.T) {
 		"funnel not allowed": {errors.New("Funnel not available; \"funnel\" node attribute not set. See https://tailscale.com/s/no-funnel."), "allow the funnel attribute"},
 		"https off":          {errors.New("Funnel not available; HTTPS must be enabled. See https://tailscale.com/s/https."), "HTTPS certificates"},
 		"timeout":            {context.DeadlineExceeded, "single-use"},
-		"other":              {errors.New("boom tskey-abc123 https://login.tailscale.com/a/secretlink"), "first address keeps working"},
+		"other":              {errors.New("boom tskey-abc123 https://login.tailscale.com/a/secretlink open /var/lib/moses-tunnel/tsnet/apps/x: permission denied dial tcp 10.1.2.3:443"), "first address keeps working"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			n := newTwoNodes(t, true, nil)
@@ -471,7 +471,7 @@ func TestAppsNode_FailureLeavesPrimaryServing(t *testing.T) {
 			}
 			primaryStillServes(t, n)
 			js := mustJSON(t, n.m.Status())
-			for _, bad := range []string{testAuthKey, "tskey-abc123", "secretlink"} {
+			for _, bad := range []string{testAuthKey, "tskey-abc123", "secretlink", "/var/lib", "10.1.2.3", "permission denied", "boom"} {
 				if strings.Contains(js, bad) {
 					t.Errorf("status JSON leaks %q: %s", bad, js)
 				}
@@ -602,14 +602,21 @@ func TestAppsNode_InteractiveLoginSurfacesLinkThenStarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := waitApps(t, n.m, AppsNeedsLogin)
-	if st.AuthURL != "https://login.tailscale.com/a/test-canary" {
-		t.Errorf("login link %q", st.AuthURL)
+	if u := n.m.AppsAuthURL(); u != "https://login.tailscale.com/a/test-canary" {
+		t.Errorf("login link %q", u)
+	}
+	// The link is for the operator-gated route only: never in the status value.
+	if js := mustJSON(t, n.m.Status()) + mustJSON(t, st); strings.Contains(js, "login.tailscale.com") || strings.Contains(strings.ToLower(js), "authurl") {
+		t.Errorf("status carries the login link: %s", js)
 	}
 	if af.addr() != "" {
 		t.Error("node started before the login finished")
 	}
 	af.finishAuth()
 	waitApps(t, n.m, AppsUp)
+	if u := n.m.AppsAuthURL(); u != "" {
+		t.Errorf("login link still offered after sign-in: %q", u)
+	}
 	primaryStillServes(t, n)
 }
 
@@ -637,7 +644,7 @@ func TestEdgeApprovalProbe(t *testing.T) {
 		w.WriteHeader(status)
 	}))
 	defer edge.Close()
-	for code, want := range map[int]bool{404: false, 403: false, 421: false, 502: false, 200: true, 302: true} {
+	for code, want := range map[int]bool{404: false, 403: false, 421: false, 502: false, 200: true, 204: true, 302: false, 301: false} {
 		status = code
 		ok, err := edgeApprovalProbe(context.Background(), edge.URL, testPrimaryHost)
 		if err != nil || ok != want {
@@ -657,5 +664,105 @@ func TestEdgeApprovalProbe(t *testing.T) {
 	}
 	if ok, err := edgeApprovalProbe(context.Background(), "http://127.0.0.1:1", testPrimaryHost); ok || err == nil {
 		t.Errorf("unreachable edge: ok=%v err=%v, want not approved + error", ok, err)
+	}
+}
+
+// --- review follow-up 1 ---------------------------------------------------------
+
+// P2-1: the second node follows the primary's RUNNING access mode.
+func TestAppsNode_FollowsRunningAccessModeNotSavedOne(t *testing.T) {
+	n := newTwoNodes(t, false, nil)
+	cfg := n.m.EffectiveConfig()
+	cfg.AccessMode = AccessTailnet
+	n.m.SetConfig(cfg)
+	if err := n.m.Enable(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// A saved change to Public applies to the primary only at its next Enable.
+	cfg.AccessMode, cfg.AppsNode = AccessFunnel, true
+	n.m.SetConfig(cfg)
+	n.m.ReconcileAppsNode()
+	waitApps(t, n.m, AppsUp)
+	if got := n.apps.observedCfg().AccessMode; got != AccessTailnet {
+		t.Fatalf("primary runs tailnet-only but the apps node started in %q mode", got)
+	}
+	// Restarting the primary into the new mode moves the apps node with it.
+	if err := n.m.Disable(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.m.Enable(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitApps(t, n.m, AppsUp)
+	if got := n.apps.observedCfg().AccessMode; got != AccessFunnel {
+		t.Errorf("after restarting the primary in funnel mode the apps node runs %q", got)
+	}
+}
+
+// P3-4: backoff restarts after a healthy run.
+func TestNextBackoff(t *testing.T) {
+	base := 30 * time.Second
+	if got := nextBackoff(5*time.Minute, base, true); got != base {
+		t.Errorf("after a healthy run: %v, want %v", got, base)
+	}
+	if got := nextBackoff(base, base, false); got != 2*base {
+		t.Errorf("doubling: %v", got)
+	}
+	if got := nextBackoff(8*time.Minute, base, false); got != 10*time.Minute {
+		t.Errorf("cap: %v", got)
+	}
+}
+
+// P3-4: the node stops when the primary stops being approved, and returns when approved again.
+func TestAppsNode_StopsWhenPrimaryNoLongerApproved(t *testing.T) {
+	var approved atomic.Bool
+	approved.Store(true)
+	n := newTwoNodes(t, true, &approved)
+	n.m.WithAppsReprobe(10 * time.Millisecond)
+	if err := n.m.Enable(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitApps(t, n.m, AppsUp)
+	aAddr := waitForAddr(t, n.apps)
+	approved.Store(false)
+	st := waitApps(t, n.m, AppsWaiting)
+	if !strings.Contains(st.Message, "no longer approved") || st.PublicURL != "" {
+		t.Errorf("status %+v", st)
+	}
+	if _, err := net.DialTimeout("tcp", aAddr, 300*time.Millisecond); err == nil {
+		t.Error("apps listener still accepts connections after approval was lost")
+	}
+	primaryStillServes(t, n)
+	approved.Store(true)
+	waitApps(t, n.m, AppsUp)
+}
+
+// P3-5: sane timeouts on both public listeners, none that cut streams.
+func TestPublicListeners_HaveTimeoutsButNoStreamCutters(t *testing.T) {
+	check := func(name string, s *http.Server) {
+		if s.ReadHeaderTimeout <= 0 || s.IdleTimeout <= 0 {
+			t.Errorf("%s: ReadHeaderTimeout %v IdleTimeout %v, want both set", name, s.ReadHeaderTimeout, s.IdleTimeout)
+		}
+		if s.ReadTimeout != 0 || s.WriteTimeout != 0 {
+			t.Errorf("%s: Read/WriteTimeout would cut WebSockets and long streams", name)
+		}
+	}
+	n := newTwoNodes(t, true, nil)
+	if err := n.m.Enable(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitApps(t, n.m, AppsUp)
+	n.m.mu.Lock()
+	primary, apps := n.m.srv, n.m.appsSup.srv
+	n.m.mu.Unlock()
+	check("primary", primary)
+	check("apps", apps)
+}
+
+// P3-6: an override equal to the primary's name is never used.
+func TestAppsHostname_NeverEqualsPrimary(t *testing.T) {
+	got := AppsHostname(Config{Hostname: "same", AppsHostname: "SAME"})
+	if got != "same-apps" {
+		t.Errorf("got %q, want the default", got)
 	}
 }

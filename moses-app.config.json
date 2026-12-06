@@ -42,7 +42,7 @@
       "ingress": { "enabled": true },
       "resources": {
         "cpu": { "request": "100m", "limit": "200m" },
-        "memory": { "request": "192Mi", "limit": "384Mi" }
+        "memory": { "request": "128Mi", "limit": "384Mi" }
       }
     }
   },

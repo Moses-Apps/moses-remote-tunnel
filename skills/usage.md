@@ -64,7 +64,7 @@ agent calls:
 
 - `GET  /api/v1/status` — `{ enabled, running, publicURL, provider, tailnet,
   exposureScope, appPathPrefix, accessMode, apps }` (`apps` = the optional second
-  address: `{ enabled, phase, hostname, publicURL, authURL?, message }`) plus a secret-free `config`
+  address: `{ enabled, phase, hostname, publicURL, message }`) plus a secret-free `config`
   view. Never returns the auth key.
 - `GET  /api/v1/tunnel/config` — `{ authKeyConfigured, edgeURLConfigured,
   edgeURL, hostname, exposureScope, appPathPrefix, accessMode, appsNode,
@@ -85,7 +85,8 @@ agent calls:
 - `POST /api/v1/tunnel/auth/start` — begin **interactive** Tailscale login: a
   tsnet node is started with no pre-set auth key and a login URL is surfaced.
 - `GET  /api/v1/tunnel/auth/status` — poll the interactive-login state
-  (`{ inProgress, authURL, backendState, authenticated }`).
+  (`{ auth: { inProgress, authURL, backendState, authenticated }, apps: { authURL? } }`;
+  `apps.authURL` is the second address's login link, only here, never in status).
 - `GET  /health`, `GET /api/openapi.json` — probe + discovery hook.
 
 The operator endpoints enforce the agent refusal, the gateway-identity check
@@ -98,7 +99,7 @@ Optional and **off by default**: a second tsnet node (`<node>-apps`) that
 serves only the host-guarded reverse proxy to the Moses edge, so Moses can give
 apps an address of their own. A person switches it on in the panel
 (`appsNode`). It starts only after the first address is approved in Moses (the
-app asks the edge for `/` with that Host; 2xx/3xx = approved), and the person
+app asks the edge for `/` with that Host; 2xx = approved, 403 = not yet), and the person
 then approves the second address in Moses as *Apps for <first address>*. If it
 cannot start, the first address keeps serving and the panel says why. It has no
 control panel and no API of this app. Agents do not operate it (same rule as

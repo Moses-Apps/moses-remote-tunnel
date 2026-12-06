@@ -286,3 +286,28 @@ func TestMemoryLimitAgreesBetweenConfigAndChart(t *testing.T) {
 	}
 	t.Fatal("no app service in helm/values.yaml")
 }
+
+// GOMEMLIMIT is derived from the chart's own memory limit (85%), not a second
+// hand-set number.
+func TestChart_GoMemLimitDerivedFromLimit(t *testing.T) {
+	d := appDeployment(t, renderChart(t))
+	got, ok := envValue(d, "GOMEMLIMIT")
+	if !ok || got != "326MiB" { // 85% of 384Mi
+		t.Errorf("GOMEMLIMIT = %q (present %v), want 326MiB (85%% of the 384Mi limit)", got, ok)
+	}
+	var vals struct {
+		Services []struct {
+			Resources struct {
+				Limits   map[string]string `yaml:"limits"`
+				Requests map[string]string `yaml:"requests"`
+			} `yaml:"resources"`
+		} `yaml:"services"`
+	}
+	raw, _ := os.ReadFile("helm/values.yaml")
+	if err := yaml.Unmarshal(raw, &vals); err != nil {
+		t.Fatal(err)
+	}
+	if r := vals.Services[0].Resources; r.Limits["memory"] != "384Mi" || r.Requests["memory"] != "128Mi" {
+		t.Errorf("memory request/limit = %s/%s, want 128Mi/384Mi", r.Requests["memory"], r.Limits["memory"])
+	}
+}

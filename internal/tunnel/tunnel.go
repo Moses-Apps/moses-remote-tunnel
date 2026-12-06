@@ -233,6 +233,22 @@ type Manager struct {
 	probe       ApprovalProbe   // nil → edgeApprovalProbe
 	appsPoll    time.Duration   // 0 → 15s
 	appsBackoff time.Duration   // 0 → 30s
+	appsReprobe time.Duration   // 0 → 2m
+	// appsAuthURL is the second node's login link (guarded by mu). It is NOT in
+	// State: see AppsAuthURL.
+	appsAuthURL string
+}
+
+// newPublicServer is the http.Server for each public listener (primary and
+// apps). ReadHeaderTimeout and IdleTimeout bound slow-header and idle
+// keep-alive connections; there is deliberately NO overall ReadTimeout or
+// WriteTimeout, which would cut WebSockets and long streams.
+func newPublicServer(h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
 }
 
 // NewManager builds a Manager from cfg. The tsnet-backed Funneler is created
@@ -420,7 +436,7 @@ func (m *Manager) Enable(ctx context.Context) error {
 	}
 
 	// The Host guard is outermost for BOTH scopes: see withHostGuard.
-	srv := &http.Server{Handler: withHostGuard(proxy, publicURL)}
+	srv := newPublicServer(withHostGuard(proxy, publicURL))
 	m.mu.Lock()
 	m.running = true
 	m.public = publicURL
@@ -501,6 +517,7 @@ func (m *Manager) teardown(ctx context.Context, persistOff bool) error {
 	m.runPrefix = ""
 	m.runMode = ""
 	m.apps = AppsState{Enabled: m.cfg.AppsNode, Phase: AppsOff, Hostname: AppsHostname(m.cfg)}
+	m.appsAuthURL = ""
 	m.mu.Unlock()
 
 	if persistOff && persist != nil {

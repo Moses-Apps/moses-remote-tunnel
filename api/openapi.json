@@ -161,7 +161,6 @@
               "phase": { "type": "string", "enum": ["off", "waiting", "starting", "needs_login", "up", "error"] },
               "hostname": { "type": "string" },
               "publicURL": { "type": "string" },
-              "authURL": { "type": "string" },
               "message": { "type": "string" }
             }
           }

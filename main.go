@@ -738,6 +738,23 @@ func handleTunnelConfigSave(w http.ResponseWriter, r *http.Request) {
 	// current effective config) must be enforceable. ScopeApp without a usable
 	// app path prefix is rejected so a save can never leave the connector in a
 	// state where "app" scope silently falls through to whole-platform.
+	// The second node's name must differ from the primary's.
+	{
+		cur := currentEffectiveConfig()
+		if req.Hostname != nil {
+			cur.Hostname = *req.Hostname
+		}
+		apps := strings.ToLower(strings.TrimSpace(cur.AppsHostname))
+		if req.AppsHostname != nil {
+			apps = *req.AppsHostname
+		}
+		if apps != "" && apps == strings.ToLower(tunnel.EffectiveHostname(cur)) {
+			writeTunnelError(w, http.StatusBadRequest,
+				"appsHostname must differ from the first address's node name")
+			return
+		}
+	}
+
 	if err := validateScopeAfterMerge(req); err != "" {
 		writeTunnelError(w, http.StatusBadRequest, err)
 		return
@@ -745,6 +762,7 @@ func handleTunnelConfigSave(w http.ResponseWriter, r *http.Request) {
 
 	// Persist (merge) into the runtime-config file. The state dir is the env
 	// layer's — the file lives inside it.
+	prevApps := currentEffectiveConfig()
 	stateDir := tunnel.EnvConfig().StateDir
 	patch := tunnel.RuntimeConfig{
 		TSAuthKey:     req.TSAuthKey,
@@ -768,6 +786,12 @@ func handleTunnelConfigSave(w http.ResponseWriter, r *http.Request) {
 	// new wiring. Re-resolve through the layering so env still backstops any
 	// field the user did not set.
 	effective := tunnel.ApplyRuntimeConfig(tunnel.EnvConfig(), merged)
+	if req.AppsNode != nil && *req.AppsNode != prevApps.AppsNode {
+		log.Printf("tunnel: second address (apps) switched %s by operator %s", onOff(*req.AppsNode), operatorID(r))
+	}
+	if req.AppsHostname != nil && *req.AppsHostname != strings.ToLower(strings.TrimSpace(prevApps.AppsHostname)) {
+		log.Printf("tunnel: second address (apps) node name changed by operator %s", operatorID(r))
+	}
 	tunnelManager.SetConfig(effective)
 	if req.AppsNode != nil || req.AppsHostname != nil {
 		// The second node follows the switch live (starts, stops or renames); it
@@ -925,8 +949,17 @@ func handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	if tunnelManager != nil {
 		auth = tunnelManager.AuthSnapshot(r.Context())
 	}
+	// The second node's login link lives ONLY here (operator-gated above), never
+	// in /api/v1/status, which agents can read.
+	apps := map[string]string{}
+	if tunnelManager != nil {
+		if u := tunnelManager.AppsAuthURL(); u != "" {
+			apps["authURL"] = u
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"auth": auth,
+		"apps": apps,
 	})
 }
 
@@ -967,4 +1000,21 @@ func viewerView(r *http.Request) map[string]interface{} {
 		v["reason"] = msg
 	}
 	return v
+}
+
+func onOff(b bool) string {
+	if b {
+		return "on"
+	}
+	return "off"
+}
+
+// operatorID is the gateway-delivered user id of the caller as far as the app
+// knows it (a UUID, validated like the operator check does), else "unknown".
+// It never returns any other header content.
+func operatorID(r *http.Request) string {
+	if id := strings.TrimSpace(r.Header.Get("X-Moses-User-ID")); uuidPattern.MatchString(id) {
+		return id
+	}
+	return "unknown"
 }

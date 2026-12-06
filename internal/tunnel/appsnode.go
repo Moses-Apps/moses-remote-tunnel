@@ -19,9 +19,10 @@
 //
 // APPROVAL GATE. The tunnel has no channel to the platform and may not invent
 // one, so it cannot be TOLD that the primary address was approved. It observes
-// the same thing any visitor observes: the Moses edge answers an unapproved
-// public name with 404 and an approved one with the Moses app (see
-// edgeApprovalProbe). Until the probe sees an answer that is not a refusal, the
+// the same thing any request from this pod observes: the platform's origin guard
+// answers an unapproved public name with 403 (remote_access_host_not_approved /
+// remote_access_not_approved) and an approved one with the Moses app, 200 (see
+// edgeApprovalProbe). Until the probe sees a 2xx answer, the
 // apps node is not started, so the first pending item the platform raises
 // always names the primary address. The probe is a seam (ApprovalProbe) so the
 // rule can change without touching the lifecycle.
@@ -59,10 +60,12 @@ func ValidAppsHostname(v string) bool { return dnsLabel.MatchString(v) }
 // valid label, otherwise "<primary>-apps" (the primary part is shortened so the
 // whole name stays a legal 63-character label).
 func AppsHostname(cfg Config) string {
-	if h := strings.ToLower(strings.TrimSpace(cfg.AppsHostname)); h != "" && ValidAppsHostname(h) {
+	primary := strings.ToLower(EffectiveHostname(cfg))
+	// An override equal to the primary's own name is ignored: two nodes must
+	// never ask for the same name.
+	if h := strings.ToLower(strings.TrimSpace(cfg.AppsHostname)); h != "" && ValidAppsHostname(h) && h != primary {
 		return h
 	}
-	primary := strings.ToLower(EffectiveHostname(cfg))
 	if max := 63 - len(appsHostnameSuffix); len(primary) > max {
 		primary = strings.TrimRight(primary[:max], "-")
 	}
@@ -79,14 +82,13 @@ func appsStateDir(cfg Config) string {
 }
 
 // appsNodeConfig derives the apps node's Config from the primary's: own name,
-// own state dir, same auth key, access mode and edge. The exposure scope is
-// not carried (the apps node only exists under the platform scope).
+// own state dir, same auth key and edge. The caller sets AccessMode to the
+// primary's RUNNING mode (reconcileAppsLocked); this function copies whatever
+// the config holds.
 func appsNodeConfig(cfg Config) Config {
 	c := cfg
 	c.Hostname = AppsHostname(cfg)
 	c.StateDir = appsStateDir(cfg)
-	c.ExposureScope = ScopePlatform
-	c.AppPathPrefix = ""
 	return c
 }
 
@@ -121,9 +123,11 @@ const (
 	AppsError AppsPhase = "error"
 )
 
-// AppsState is the secret-free snapshot of the apps node for the panel. It
-// carries no key: AuthURL is the one-time account-scoped login link (not a
-// secret, same as AuthState.AuthURL).
+// AppsState is the snapshot of the apps node for the panel and for the
+// agent-readable status endpoint. It carries no key and NO login link: the
+// account-scoped Tailscale login link of the second node is served only through
+// the operator-gated route (Manager.AppsAuthURL), exactly like the primary's.
+// It never carries raw internal error text either (see describeAppsError).
 type AppsState struct {
 	// Enabled is the persisted opt-in.
 	Enabled bool `json:"enabled"`
@@ -133,8 +137,6 @@ type AppsState struct {
 	Hostname string `json:"hostname"`
 	// PublicURL is the second address once the node is up.
 	PublicURL string `json:"publicURL"`
-	// AuthURL is the Tailscale login link while Phase is needs_login.
-	AuthURL string `json:"authURL,omitempty"`
 	// Message is one plain sentence about the current phase.
 	Message string `json:"message"`
 }
@@ -145,10 +147,10 @@ type AppsState struct {
 type ApprovalProbe func(ctx context.Context, edgeURL, host string) (approved bool, err error)
 
 // edgeApprovalProbe asks the Moses edge for "/" with the primary's public name
-// as Host, exactly as a visitor's request would arrive, and treats a 2xx/3xx
-// answer as "served". The edge answers an unapproved name with 404 (README:
-// "The public name returns not found until an admin approves it"). No redirect
-// is followed and nothing is sent that a visitor could not send; no platform API
+// as Host, as a request from this pod would arrive, and treats a 2xx answer as
+// "served". An unapproved name is answered 403 by the platform's origin guard
+// (expected; to be confirmed by the owner's spike). Redirects are not followed
+// and a 3xx is NOT approval and nothing is sent that a visitor could not send; no platform API
 // is called. The request carries no identity headers.
 func edgeApprovalProbe(ctx context.Context, edgeURL, host string) (bool, error) {
 	u, err := url.Parse(strings.TrimSpace(edgeURL))
@@ -170,7 +172,7 @@ func edgeApprovalProbe(ctx context.Context, edgeURL, host string) (bool, error) 
 		return false, err
 	}
 	_ = resp.Body.Close()
-	return resp.StatusCode >= 200 && resp.StatusCode < 400, nil
+	return resp.StatusCode >= 200 && resp.StatusCode < 300, nil
 }
 
 // WithAppsFunneler swaps the Funneler factory used for the apps node only.
@@ -197,7 +199,37 @@ func (m *Manager) WithAppsTiming(poll, backoff time.Duration) *Manager {
 type appsSupervisor struct {
 	cancel context.CancelFunc
 	done   chan struct{}
-	host   string // node name the loop was started with
+	host   string       // node name the loop was started with
+	lost   bool         // approval was lost once; the waiting text says so (supervisor goroutine only)
+	srv    *http.Server // the serving listener's server while up (guarded by Manager.mu)
+}
+
+// errPrimaryNotApproved ends an attempt when the re-probe shows Moses no longer
+// serves the primary address.
+const lostApprovalMsg = "The first address is no longer approved in Moses, so the second address is switched off until it is approved again."
+
+var errSameName = errors.New("the second node got the same name as the first address")
+
+var errPrimaryNotApproved = errors.New("the first address is no longer approved")
+
+// nextBackoff is the retry wait after a failed attempt: it starts over at base
+// after an attempt that reached "up" (a healthy run), otherwise it doubles up to
+// ten minutes.
+func nextBackoff(cur, base time.Duration, reachedUp bool) time.Duration {
+	if reachedUp {
+		return base
+	}
+	if cur *= 2; cur > 10*time.Minute {
+		cur = 10 * time.Minute
+	}
+	return cur
+}
+
+// WithAppsReprobe sets how often an up apps node re-checks that the primary is
+// still approved (production: 2 minutes). Test seam.
+func (m *Manager) WithAppsReprobe(d time.Duration) *Manager {
+	m.appsReprobe = d
+	return m
 }
 
 // setApps updates the apps snapshot under m.mu.
@@ -208,7 +240,23 @@ func (m *Manager) setApps(mut func(*AppsState)) {
 }
 
 func (m *Manager) phase(p AppsPhase, msg string) {
-	m.setApps(func(a *AppsState) { a.Phase, a.Message, a.AuthURL = p, msg, "" })
+	m.mu.Lock()
+	m.apps.Phase, m.apps.Message = p, msg
+	m.appsAuthURL = ""
+	m.mu.Unlock()
+}
+
+// AppsAuthURL returns the second node's Tailscale login link while it waits for
+// a sign-in, else "". The link enrols a node into whoever opens it, so callers
+// MUST be operator-gated (main.go serves it only on /tunnel/auth/status). It is
+// never part of State, never logged.
+func (m *Manager) AppsAuthURL() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.apps.Phase != AppsNeedsLogin {
+		return ""
+	}
+	return m.appsAuthURL
 }
 
 // ReconcileAppsNode makes the apps node match the current Config and the
@@ -229,6 +277,12 @@ func (m *Manager) reconcileAppsLocked() {
 	cfg := m.cfg
 	running := m.running
 	primaryURL := m.public
+	// The second node follows the primary's RUNNING access mode, never the saved
+	// one: a saved change applies to the primary only at its next Enable, and the
+	// second node must not become public while the primary is private.
+	if running {
+		cfg.AccessMode = m.runMode
+	}
 	sup := m.appsSup
 	m.mu.Unlock()
 
@@ -296,32 +350,38 @@ func (m *Manager) stopAppsLocked() {
 // A panic is contained here and never reaches the primary.
 func (m *Manager) superviseApps(ctx context.Context, s *appsSupervisor, cfg Config, primaryURL string) {
 	defer close(s.done)
-	backoff := m.appsBackoff
-	if backoff <= 0 {
-		backoff = 30 * time.Second
+	base := m.appsBackoff
+	if base <= 0 {
+		base = 30 * time.Second
 	}
+	backoff := base
 	for ctx.Err() == nil {
-		err := m.appsAttempt(ctx, cfg, primaryURL)
+		reachedUp, err := m.appsAttempt(ctx, s, cfg, primaryURL)
 		if ctx.Err() != nil {
 			return
 		}
-		msg := describeAppsError(err, cfg)
+		// Details go to the log only (redacted); the status gets a small set of
+		// plain messages (describeAppsError).
 		log.Printf("tunnel: apps node: %s", RedactLoginURLs(fmt.Sprint(err)))
-		m.phase(AppsError, msg)
+		if errors.Is(err, errPrimaryNotApproved) {
+			s.lost = true
+			m.phase(AppsWaiting, lostApprovalMsg)
+			backoff = base
+			continue
+		}
+		m.phase(AppsError, describeAppsError(err, cfg))
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(backoff):
 		}
-		if backoff *= 2; backoff > 10*time.Minute {
-			backoff = 10 * time.Minute
-		}
+		backoff = nextBackoff(backoff, base, reachedUp)
 	}
 }
 
 // appsAttempt is one start-to-stop run of the apps node. It returns when the
 // node stopped or could not start; a nil error means ctx was cancelled.
-func (m *Manager) appsAttempt(ctx context.Context, primary Config, primaryURL string) (err error) {
+func (m *Manager) appsAttempt(ctx context.Context, sup *appsSupervisor, primary Config, primaryURL string) (reachedUp bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("internal error: %v", r)
@@ -331,14 +391,14 @@ func (m *Manager) appsAttempt(ctx context.Context, primary Config, primaryURL st
 	primaryHost := hostOf(primaryURL)
 
 	// 1. Wait until Moses serves the primary address.
-	if err := m.waitPrimaryApproved(ctx, cfg, primaryHost); err != nil {
-		return err
+	if err := m.waitPrimaryApproved(ctx, cfg, primaryHost, sup.lost); err != nil {
+		return false, err
 	}
 
 	// 2. Bring the node up.
 	m.phase(AppsStarting, "Starting the second address…")
 	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
-		return fmt.Errorf("state directory: %w", err)
+		return false, fmt.Errorf("state directory: %w", err)
 	}
 	newFunc := m.appsNewFunc
 	if newFunc == nil {
@@ -349,55 +409,80 @@ func (m *Manager) appsAttempt(ctx context.Context, primary Config, primaryURL st
 
 	if strings.TrimSpace(cfg.AuthKey) == "" {
 		if err := m.appsInteractiveLogin(ctx, f, cfg); err != nil {
-			return err
+			return false, err
 		}
 	}
 	startCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	publicURL, _, ln, err := f.Start(startCtx, cfg)
 	cancel()
 	if err != nil {
-		return err
+		return false, err
 	}
 	apps := hostOf(publicURL)
 	if apps == "" || apps == primaryHost {
 		_ = ln.Close()
-		return errors.New("the second node got the same name as the first address")
+		return false, errSameName
 	}
 	handler, err := newAppsHandler(cfg, publicURL)
 	if err != nil {
 		_ = ln.Close()
-		return err
+		return false, err
 	}
 
 	// 3. Serve until stopped or the server fails.
-	srv := &http.Server{Handler: handler}
+	srv := newPublicServer(handler)
+	m.mu.Lock()
+	sup.srv = srv
+	m.mu.Unlock()
 	serveErr := make(chan error, 1)
 	go func() {
 		log.Printf("tunnel: apps node serving %s traffic -> %s (url %s)", NormalizeAccessMode(cfg.AccessMode), cfg.EdgeURL, publicURL)
 		serveErr <- srv.Serve(ln)
 	}()
 	m.setApps(func(a *AppsState) {
-		a.Phase, a.PublicURL, a.AuthURL = AppsUp, publicURL, ""
+		a.Phase, a.PublicURL = AppsUp, publicURL
 		a.Message = "Approve the second address in Moses as Apps for " + primaryHost + "."
 	})
 	defer m.setApps(func(a *AppsState) { a.PublicURL = "" })
 
-	select {
-	case <-ctx.Done():
+	reprobe := m.appsReprobe
+	if reprobe <= 0 {
+		reprobe = 2 * time.Minute
+	}
+	probe := m.probe
+	if probe == nil {
+		probe = edgeApprovalProbe
+	}
+	tick := time.NewTicker(reprobe)
+	defer tick.Stop()
+	shutdown := func() {
 		sctx, c := context.WithTimeout(context.Background(), 5*time.Second)
 		defer c()
 		_ = srv.Shutdown(sctx)
-		return nil
-	case e := <-serveErr:
-		if e == nil || errors.Is(e, http.ErrServerClosed) {
-			return errors.New("the second address stopped serving")
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			shutdown()
+			return true, nil
+		case e := <-serveErr:
+			if e == nil || errors.Is(e, http.ErrServerClosed) {
+				return true, errors.New("the second address stopped serving")
+			}
+			return true, e
+		case <-tick.C:
+			// A definite "not served" answer (no error) stops the node; an error
+			// (edge unreachable) proves nothing and leaves it running.
+			if ok, perr := probe(ctx, cfg.EdgeURL, primaryHost); perr == nil && !ok && ctx.Err() == nil {
+				shutdown()
+				return true, errPrimaryNotApproved
+			}
 		}
-		return e
 	}
 }
 
 // waitPrimaryApproved polls the approval probe until it reports served.
-func (m *Manager) waitPrimaryApproved(ctx context.Context, cfg Config, primaryHost string) error {
+func (m *Manager) waitPrimaryApproved(ctx context.Context, cfg Config, primaryHost string, lost bool) error {
 	probe := m.probe
 	if probe == nil {
 		probe = edgeApprovalProbe
@@ -415,6 +500,9 @@ func (m *Manager) waitPrimaryApproved(ctx context.Context, cfg Config, primaryHo
 			return nil
 		}
 		msg := "Waiting for the first address to be approved in Moses."
+		if lost {
+			msg = lostApprovalMsg
+		}
 		if err != nil {
 			msg = "Waiting for the first address to be approved in Moses (the Moses edge could not be reached just now)."
 		}
@@ -445,12 +533,11 @@ func (m *Manager) appsInteractiveLogin(ctx context.Context, f Funneler, cfg Conf
 			return nil
 		}
 		if st.AuthURL != "" {
-			url := st.AuthURL
-			m.setApps(func(a *AppsState) {
-				a.Phase = AppsNeedsLogin
-				a.AuthURL = url
-				a.Message = "The second address needs its own Tailscale sign-in. Open the link and approve it."
-			})
+			m.mu.Lock()
+			m.apps.Phase = AppsNeedsLogin
+			m.apps.Message = "The second address needs its own Tailscale sign-in. Use the sign-in link in this panel."
+			m.appsAuthURL = st.AuthURL
+			m.mu.Unlock()
 		}
 		select {
 		case <-ctx.Done():
@@ -461,11 +548,10 @@ func (m *Manager) appsInteractiveLogin(ctx context.Context, f Funneler, cfg Conf
 }
 
 // describeAppsError turns a start failure into one plain sentence that says what
-// to do. It never includes a key (tsnet errors do not carry one; RedactLoginURLs
-// is applied as well).
+// to do. It never includes the raw error (paths, addresses, links): the status
+// is readable by agents, the detail goes to the log only.
 func describeAppsError(err error, cfg Config) string {
-	e := RedactLoginURLs(fmt.Sprint(err))
-	l := strings.ToLower(e)
+	l := strings.ToLower(RedactLoginURLs(fmt.Sprint(err)))
 	switch {
 	case strings.Contains(l, "funnel not available") && strings.Contains(l, "node attribute"):
 		return "Funnel is not allowed for the second address. In your Tailscale access policy, allow the funnel attribute for this node too " +
@@ -475,10 +561,12 @@ func describeAppsError(err error, cfg Config) string {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "The second address did not come up in time. If you use an auth key, it may be single-use or expired: " +
 			"create a reusable key, or remove the key and sign in with the link instead. The first address keeps working."
+	case errors.Is(err, errSameName):
+		return "The second address was given the same name as the first one. Choose a different name for it, or remove the stale machine in the Tailscale admin console. The first address keeps working."
 	case errors.Is(err, ErrInteractiveAuthUnsupported):
 		return "This build cannot sign in interactively. Provide a reusable Tailscale auth key. The first address keeps working."
 	}
-	return "The second address could not start (" + e + "). The first address keeps working; it will try again shortly."
+	return "The second address could not start. The first address keeps working; it will try again shortly. The details are in the app's log."
 }
 
 // appsSnapshotLocked returns the apps snapshot with defaults filled in. m.mu

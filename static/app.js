@@ -371,9 +371,22 @@
       }
     }
     if (el.appsAuthLink) {
-      var ok = a.enabled && phase === 'needs_login' && /^https:\/\//.test(a.authURL || '');
-      el.appsAuthLink.hidden = !ok;
-      if (ok) el.appsAuthLink.href = a.authURL;
+      // The login link is not part of status (agents can read that). It comes
+      // from the operator-gated auth/status route, only while sign-in is needed.
+      var need = a.enabled && phase === 'needs_login';
+      if (!need) {
+        el.appsAuthLink.hidden = true;
+      } else {
+        fetch(base + '/api/v1/tunnel/auth/status')
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (d) {
+            var u = d && d.apps && d.apps.authURL;
+            var ok = !!u && /^https:\/\//.test(u);
+            el.appsAuthLink.hidden = !ok;
+            if (ok) el.appsAuthLink.href = u;
+          })
+          .catch(function () { el.appsAuthLink.hidden = true; });
+      }
     }
   }
 
