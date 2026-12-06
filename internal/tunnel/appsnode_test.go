@@ -926,3 +926,39 @@ func TestAppsNode_NotStartedStaysOffOnUnknownAndRefused(t *testing.T) {
 		})
 	}
 }
+
+// refused, approved, refused: the approval in between resets the count.
+func TestAppsNode_ApprovedBetweenRefusalsResetsCounter(t *testing.T) {
+	n, sp := newScripted(t, ProbeApproved)
+	starts := countStarts(n)
+	if err := n.m.Enable(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitApps(t, n.m, AppsUp)
+	sp.set(ProbeRefused, ProbeApproved, ProbeRefused, ProbeApproved) // then repeats approved
+	waitCalls(t, sp, 10)
+	if got := atomic.LoadInt32(starts); got != 1 {
+		t.Fatalf("refused, approved, refused stopped the node (%d starts)", got)
+	}
+	if st := n.m.AppsStatus(); st.Phase != AppsUp {
+		t.Fatalf("phase %q", st.Phase)
+	}
+}
+
+// unknown, refused: an unclear answer does not advance the count.
+func TestAppsNode_UnknownThenRefusedDoesNotStop(t *testing.T) {
+	n, sp := newScripted(t, ProbeApproved)
+	starts := countStarts(n)
+	if err := n.m.Enable(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitApps(t, n.m, AppsUp)
+	sp.set(ProbeUnknown, ProbeRefused, ProbeApproved)
+	waitCalls(t, sp, 10)
+	if got := atomic.LoadInt32(starts); got != 1 {
+		t.Fatalf("unknown then one refusal stopped the node (%d starts)", got)
+	}
+	if st := n.m.AppsStatus(); st.Phase != AppsUp {
+		t.Fatalf("phase %q", st.Phase)
+	}
+}

@@ -494,8 +494,6 @@ func (m *Manager) appsAttempt(ctx context.Context, sup *appsSupervisor, primary 
 			}
 			return true, e
 		case <-tick.C:
-			// A definite "not served" answer (no error) stops the node; an error
-			// (edge unreachable) proves nothing and leaves it running.
 			// Only repeated, definite refusals stop a running node; an unclear
 			// answer (edge restarting, 5xx, 429) changes nothing and does not
 			// move the counter either way.
